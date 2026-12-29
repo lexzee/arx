@@ -60,7 +60,9 @@ delete support from milestone 2.
   `FILE_DISPOSITION_POSIX_SEMANTICS` for delete.
   All handles must permit `FILE_SHARE_DELETE` and the source handle must request
   `DELETE` (`0x00010000`); `SYNCHRONIZE` (`0x00100000`) does not authorize
-  rename or delete operations.
+  rename or delete operations. For POSIX disposition deletion, close the handle
+  that issued the disposition to remove the visible pathname; other open handles
+  remain valid until they are closed.
 - `tests/manual_stage3c.ps1` exercises these extended APIs, including a nested
   file handle across a directory rename and final-handle-close object
   reclamation. Restart an existing mount after updating the source so the new

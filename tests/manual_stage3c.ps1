@@ -257,11 +257,20 @@ function Assert-Equal {
 
 function Assert-PathMissing {
     param([string]$Path, [string]$Message)
-    if ([System.IO.File]::Exists($Path) -or
-        [System.IO.Directory]::Exists($Path)) {
-        throw "FAIL: $Message. Path still exists: $Path"
+    $parent = [System.IO.Path]::GetDirectoryName($Path)
+    $name = [System.IO.Path]::GetFileName($Path)
+    # File.Exists can hide access errors.  Enumerate the parent so a
+    # delete-pending pathname is not mistaken for a missing pathname.
+    # Closing the disposition handle can complete Cleanup asynchronously.
+    for ($attempt = 0; $attempt -lt 100; $attempt++) {
+        $names = @(Get-ChildItem -LiteralPath $parent -Force -Name)
+        if ($names -notcontains $name) {
+            Write-Host "PASS: $Message"
+            return
+        }
+        Start-Sleep -Milliseconds 50
     }
-    Write-Host "PASS: $Message"
+    throw "FAIL: $Message. Path still exists: $Path"
 }
 
 function Get-ObjectSet {
@@ -482,20 +491,23 @@ try {
 
     [ArxWin32]::Delete($deleteHandle1)
 
-    Assert-PathMissing $deletePath "Deleted pathname is removed immediately"
+    # POSIX deletion removes the name when the disposition handle closes,
+    # not while that handle is still open.  Existing handles remain readable.
     Assert-Equal -Actual (Read-ArxHandle $deleteHandle1) `
         -Expected "contents" `
-        -Message "First handle remains readable after delete"
-    Assert-Equal -Actual (Read-ArxHandle $deleteHandle2) `
-        -Expected "contents" `
-        -Message "Second handle remains readable after delete"
+        -Message "Delete-requesting handle remains readable before close"
     Assert-ObjectPresent $deleteObject `
         "Deleted encrypted object remains while handles are open"
 
     Close-ArxHandle $deleteHandle1
     $deleteHandle1 = $null
+    Assert-PathMissing $deletePath `
+        "Deleted pathname is removed after the delete handle closes"
+    Assert-Equal -Actual (Read-ArxHandle $deleteHandle2) `
+        -Expected "contents" `
+        -Message "Second handle remains readable after delete"
     Assert-ObjectPresent $deleteObject `
-        "Object remains after the first handle closes"
+        "Object remains after the delete handle closes"
 
     Close-ArxHandle $deleteHandle2
     $deleteHandle2 = $null
