@@ -496,6 +496,9 @@ try {
     Assert-Equal -Actual (Read-ArxHandle $deleteHandle1) `
         -Expected "contents" `
         -Message "Delete-requesting handle remains readable before close"
+    Assert-Equal -Actual (Read-ArxHandle $deleteHandle2) `
+        -Expected "contents" `
+        -Message "Second handle remains readable before delete handle closes"
     Assert-ObjectPresent $deleteObject `
         "Deleted encrypted object remains while handles are open"
 
