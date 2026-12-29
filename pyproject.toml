@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "arx"
 version = "0.1.0"
-description = "Encrypted virtual vault filesystem"
+description = "Fortis et Inviolatus - Encrypted virtual vault filesystem"
 requires-python = ">=3.11"
 dependencies = [
     "cryptography>=44.0",
