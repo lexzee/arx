@@ -94,9 +94,10 @@ public static class ArxWin32
 
     private static Win32Exception Error(string operation, string path)
     {
+        int error = Marshal.GetLastWin32Error();
         return new Win32Exception(
-            Marshal.GetLastWin32Error(),
-            operation + " failed for " + path);
+            error,
+            operation + " failed for " + path + " (Win32 error " + error + ")");
     }
 
     public static SafeFileHandle Open(string path, bool directory)
@@ -163,12 +164,17 @@ public static class ArxWin32
         byte[] name = Encoding.Unicode.GetBytes(newPath + "\0");
         int nameOffset = Marshal.OffsetOf(
             typeof(RenameInfoEx), "FileName").ToInt32();
-        int allocationSize = Math.Max(
-            Marshal.SizeOf(typeof(RenameInfoEx)), nameOffset + name.Length);
+        // FILE_RENAME_INFO contains FileName[1] and may have trailing
+        // alignment.  Use the full declared size plus the complete name so
+        // both Win32 and native NT buffer-size checks are satisfied.
+        int allocationSize = Marshal.SizeOf(typeof(RenameInfoEx)) + name.Length;
         int bufferLength = allocationSize;
         IntPtr buffer = Marshal.AllocHGlobal(allocationSize);
         try
         {
+            for (int index = 0; index < allocationSize; index++)
+                Marshal.WriteByte(buffer, index, 0);
+
             RenameInfoEx info = new RenameInfoEx();
             info.Flags = RenamePosixSemantics |
                 (replaceIfExists ? RenameReplaceIfExists : 0);
