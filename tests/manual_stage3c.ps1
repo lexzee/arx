@@ -19,7 +19,8 @@ using Microsoft.Win32.SafeHandles;
 
 public static class ArxWin32
 {
-    private const uint DeleteAccess = 0x00100000;
+    // DELETE is bit 16; 0x00100000 is SYNCHRONIZE, not DELETE.
+    private const uint DeleteAccess = 0x00010000;
     private const uint FileReadAttributes = 0x00000080;
     private const uint GenericRead = 0x80000000;
     private const uint GenericWrite = 0x40000000;

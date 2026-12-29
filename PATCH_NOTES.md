@@ -58,7 +58,9 @@ delete support from milestone 2.
   `FILE_RENAME_POSIX_SEMANTICS` (and `FILE_RENAME_REPLACE_IF_EXISTS` for
   replacement), or `FileDispositionInfoEx` with
   `FILE_DISPOSITION_POSIX_SEMANTICS` for delete.
-  All handles must permit `FILE_SHARE_DELETE`.
+  All handles must permit `FILE_SHARE_DELETE` and the source handle must request
+  `DELETE` (`0x00010000`); `SYNCHRONIZE` (`0x00100000`) does not authorize
+  rename or delete operations.
 - `tests/manual_stage3c.ps1` exercises these extended APIs, including a nested
   file handle across a directory rename and final-handle-close object
   reclamation. Restart an existing mount after updating the source so the new
