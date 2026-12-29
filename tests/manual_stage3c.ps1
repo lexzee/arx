@@ -274,14 +274,24 @@ function Get-ObjectSet {
 
 function Get-NewObjectName {
     param($Before, [string]$Message)
+    # File.WriteAllText can return before WinFsp finishes Cleanup/Close.  The
+    # initial empty object and the first written generation may both exist
+    # during that window; the initial generation is reclaimed on final close.
+    for ($attempt = 0; $attempt -lt 100; $attempt++) {
+        $after = Get-ObjectSet
+        $newNames = @(
+            $after.Keys | Where-Object { -not $Before.ContainsKey($_) }
+        )
+        if ($newNames.Count -eq 1) {
+            return $newNames[0]
+        }
+        Start-Sleep -Milliseconds 50
+    }
     $after = Get-ObjectSet
     $newNames = @(
         $after.Keys | Where-Object { -not $Before.ContainsKey($_) }
     )
-    if ($newNames.Count -ne 1) {
-        throw "FAIL: $Message. Expected one new object, found: $($newNames -join ', ')"
-    }
-    return $newNames[0]
+    throw "FAIL: $Message. Expected one new object after close, found: $($newNames -join ', ')"
 }
 
 function Assert-ObjectPresent {
