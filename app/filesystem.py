@@ -186,6 +186,52 @@ def _remap_windows_path(
     return PureWindowsPath(new_path).joinpath(*suffix)
 
 
+_POSIX_UNLINK_RENAME_FLAG = 0x20000000
+_VOLUME_PARAMS_FLAGS_OFFSET = 36
+_MINIMUM_POSIX_WINFSP_VERSION = 0x0001000A  # WinFsp 1.10 (2022)
+
+
+def _check_posix_winfsp_support() -> None:
+    """Refuse to mount with a driver that cannot implement POSIX semantics."""
+    from winfspy.plumbing import ffi, lib, nt_success
+
+    version = ffi.new("uint32_t *")
+    try:
+        result = lib.FspVersion(version)
+    except (AttributeError, OSError) as exc:
+        raise RuntimeError(
+            "This winfspy installation cannot query the WinFsp version. "
+            "Install WinFsp 2022 (1.10) or newer and rebuild winfspy."
+        ) from exc
+    if not nt_success(result):
+        raise RuntimeError(
+            "Unable to query the installed WinFsp version. Install WinFsp "
+            "2022 (1.10) or newer to use open-handle rename semantics."
+        )
+    if version[0] < _MINIMUM_POSIX_WINFSP_VERSION:
+        major = version[0] >> 16
+        minor = version[0] & 0xFFFF
+        raise RuntimeError(
+            f"WinFsp {major}.{minor} does not support POSIX unlink/rename. "
+            "Install WinFsp 2022 (1.10) or newer."
+        )
+
+
+def _enable_posix_unlink_rename(volume_params) -> None:
+    """Set SupportsPosixUnlinkRename before FspFileSystemCreate copies params."""
+    from winfspy.plumbing import ffi
+
+    # The V0 fields occupy 36 bytes before the 32-bit flag word.  In WinFsp
+    # 1.10+, SupportsPosixUnlinkRename is bit 29 (0x20000000) of that word.
+    # Char-pointer arithmetic avoids adding another struct declaration to the
+    # binding's CFFI instance.
+    flags = ffi.cast(
+        "uint32_t *",
+        ffi.cast("char *", volume_params) + _VOLUME_PARAMS_FLAGS_OFFSET,
+    )
+    flags[0] |= _POSIX_UNLINK_RENAME_FLAG
+
+
 def _scan_encrypted_object(path: Path):
     """Validate the chunk framing and collect offsets without decrypting data."""
     offsets: list[int] = []
@@ -1628,7 +1674,17 @@ def mount_vault(vault, data_key: bytes, mountpoint: str, debug: bool = False):
     from winfspy.plumbing.win32_filetime import filetime_now
 
     operations = ARXOperations(vault, data_key)
-    fs = FileSystem(
+
+    class PosixFileSystem(FileSystem):
+        def _apply_volume_params(self):
+            super()._apply_volume_params()
+            # This must happen before FileSystem._create_file_system calls
+            # FspFileSystemCreate.  Otherwise the kernel rejects renames with
+            # open descendants before our rename callback is invoked.
+            _check_posix_winfsp_support()
+            _enable_posix_unlink_rename(self._volume_params)
+
+    fs = PosixFileSystem(
         str(mountpoint),
         operations,
         sector_size=512,

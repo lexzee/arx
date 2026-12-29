@@ -1,0 +1,470 @@
+[CmdletBinding()]
+param(
+    [string]$Mount = "V:",
+    [string]$VaultObjects = ".\Vault\objects"
+)
+
+$ErrorActionPreference = "Stop"
+
+# WinFsp 2022+ and Windows 10 1607+ are required for POSIX unlink/rename.
+# The helper opens handles with FILE_SHARE_DELETE and uses the extended
+# handle-based APIs; MoveFile/File.Delete use legacy semantics instead.
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+public static class ArxWin32
+{
+    private const uint DeleteAccess = 0x00100000;
+    private const uint FileReadAttributes = 0x00000080;
+    private const uint GenericRead = 0x80000000;
+    private const uint GenericWrite = 0x40000000;
+    private const uint ShareAll = 0x00000007;
+    private const uint OpenExisting = 3;
+    private const uint FileFlagBackupSemantics = 0x02000000;
+    private const uint FileAttributeNormal = 0x00000080;
+    private const uint FileBegin = 0;
+    // Win32 FILE_INFO_BY_HANDLE_CLASS values (not the NT values 65/64).
+    private const int FileRenameInfoEx = 22;
+    private const int FileDispositionInfoEx = 21;
+    private const uint RenameReplaceIfExists = 0x00000001;
+    private const uint RenamePosixSemantics = 0x00000002;
+    private const uint DispositionDelete = 0x00000001;
+    private const uint DispositionPosixSemantics = 0x00000002;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RenameInfoEx
+    {
+        public uint Flags;
+        // RootDirectory alignment supplies any architecture-specific padding.
+        public IntPtr RootDirectory;
+        public uint FileNameLength;
+        public ushort FileName;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateFile(
+        string fileName,
+        uint desiredAccess,
+        uint shareMode,
+        IntPtr securityAttributes,
+        uint creationDisposition,
+        uint flagsAndAttributes,
+        IntPtr templateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetFileInformationByHandle(
+        SafeFileHandle fileHandle,
+        int fileInformationClass,
+        IntPtr fileInformation,
+        uint bufferLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetFilePointerEx(
+        SafeFileHandle fileHandle,
+        long distanceToMove,
+        IntPtr newFilePointer,
+        uint moveMethod);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetEndOfFile(SafeFileHandle fileHandle);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool ReadFile(
+        SafeFileHandle fileHandle,
+        [Out] byte[] buffer,
+        uint bytesToRead,
+        out uint bytesRead,
+        IntPtr overlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool WriteFile(
+        SafeFileHandle fileHandle,
+        [In] byte[] buffer,
+        uint bytesToWrite,
+        out uint bytesWritten,
+        IntPtr overlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool FlushFileBuffers(SafeFileHandle fileHandle);
+
+    private static Win32Exception Error(string operation, string path)
+    {
+        return new Win32Exception(
+            Marshal.GetLastWin32Error(),
+            operation + " failed for " + path);
+    }
+
+    public static SafeFileHandle Open(string path, bool directory)
+    {
+        // Directories must not be opened with write access.  The rename
+        // operation only needs DELETE and FILE_READ_ATTRIBUTES on them.
+        uint access = DeleteAccess | (directory
+            ? FileReadAttributes
+            : GenericRead | GenericWrite);
+        uint flags = directory ? FileFlagBackupSemantics : FileAttributeNormal;
+        IntPtr handle = CreateFile(
+            path, access, ShareAll, IntPtr.Zero, OpenExisting, flags,
+            IntPtr.Zero);
+        if (handle == new IntPtr(-1))
+            throw Error("CreateFile", path);
+        return new SafeFileHandle(handle, true);
+    }
+
+    public static string ReadAll(SafeFileHandle handle)
+    {
+        if (!SetFilePointerEx(handle, 0, IntPtr.Zero, FileBegin))
+            throw Error("SetFilePointerEx", "handle");
+
+        using (var output = new MemoryStream())
+        {
+            byte[] buffer = new byte[4096];
+            while (true)
+            {
+                uint count;
+                if (!ReadFile(handle, buffer, (uint)buffer.Length,
+                    out count, IntPtr.Zero))
+                    throw Error("ReadFile", "handle");
+                if (count == 0)
+                    break;
+                output.Write(buffer, 0, (int)count);
+            }
+            return Encoding.UTF8.GetString(output.ToArray());
+        }
+    }
+
+    public static void WriteAll(SafeFileHandle handle, string text)
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes(text);
+        if (!SetFilePointerEx(handle, 0, IntPtr.Zero, FileBegin) ||
+            !SetEndOfFile(handle))
+            throw Error("SetEndOfFile", "handle");
+
+        if (bytes.Length > 0)
+        {
+            uint written;
+            if (!WriteFile(handle, bytes, (uint)bytes.Length,
+                out written, IntPtr.Zero))
+                throw Error("WriteFile", "handle");
+            if (written != (uint)bytes.Length)
+                throw new IOException("WriteFile wrote a partial buffer");
+        }
+        if (!FlushFileBuffers(handle))
+            throw Error("FlushFileBuffers", "handle");
+    }
+
+    public static void Rename(
+        SafeFileHandle handle, string newPath, bool replaceIfExists)
+    {
+        byte[] name = Encoding.Unicode.GetBytes(newPath + "\0");
+        int nameOffset = Marshal.OffsetOf(
+            typeof(RenameInfoEx), "FileName").ToInt32();
+        int allocationSize = Math.Max(
+            Marshal.SizeOf(typeof(RenameInfoEx)), nameOffset + name.Length);
+        int bufferLength = allocationSize;
+        IntPtr buffer = Marshal.AllocHGlobal(allocationSize);
+        try
+        {
+            RenameInfoEx info = new RenameInfoEx();
+            info.Flags = RenamePosixSemantics |
+                (replaceIfExists ? RenameReplaceIfExists : 0);
+            info.RootDirectory = IntPtr.Zero;
+            info.FileNameLength = (uint)(name.Length - 2);
+            Marshal.StructureToPtr(info, buffer, false);
+            Marshal.Copy(name, 0, IntPtr.Add(buffer, nameOffset), name.Length);
+
+            if (!SetFileInformationByHandle(
+                handle, FileRenameInfoEx, buffer, (uint)bufferLength))
+                throw Error("SetFileInformationByHandle(RenameEx)", newPath);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
+    public static void Delete(SafeFileHandle handle)
+    {
+        IntPtr buffer = Marshal.AllocHGlobal(4);
+        try
+        {
+            Marshal.WriteInt32(buffer,
+                (int)(DispositionDelete | DispositionPosixSemantics));
+            if (!SetFileInformationByHandle(
+                handle, FileDispositionInfoEx, buffer, 4))
+                throw Error("SetFileInformationByHandle(DispositionEx)", "handle");
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+}
+'@
+
+$script:Utf8NoBom = New-Object System.Text.UTF8Encoding -ArgumentList $false
+$mountRoot = $Mount
+if (-not $mountRoot.EndsWith('\')) {
+    $mountRoot += '\'
+}
+
+if (-not (Test-Path -LiteralPath $VaultObjects -PathType Container)) {
+    throw "Encrypted objects directory not found: $VaultObjects"
+}
+
+$guid = [System.Guid]::NewGuid()
+$testRoot = Join-Path $mountRoot ("__stage3c_" + $guid.ToString("N"))
+
+function Assert-Equal {
+    param($Actual, $Expected, [string]$Message)
+    if ([string]$Actual -cne [string]$Expected) {
+        throw "FAIL: $Message. Expected '$Expected', got '$Actual'."
+    }
+    Write-Host "PASS: $Message"
+}
+
+function Assert-PathMissing {
+    param([string]$Path, [string]$Message)
+    if ([System.IO.File]::Exists($Path) -or
+        [System.IO.Directory]::Exists($Path)) {
+        throw "FAIL: $Message. Path still exists: $Path"
+    }
+    Write-Host "PASS: $Message"
+}
+
+function Get-ObjectSet {
+    $result = @{}
+    Get-ChildItem -LiteralPath $VaultObjects -File | ForEach-Object {
+        $result[$_.Name] = $true
+    }
+    return $result
+}
+
+function Get-NewObjectName {
+    param($Before, [string]$Message)
+    $after = Get-ObjectSet
+    $newNames = @(
+        $after.Keys | Where-Object { -not $Before.ContainsKey($_) }
+    )
+    if ($newNames.Count -ne 1) {
+        throw "FAIL: $Message. Expected one new object, found: $($newNames -join ', ')"
+    }
+    return $newNames[0]
+}
+
+function Assert-ObjectPresent {
+    param([string]$ObjectName, [string]$Message)
+    $after = Get-ObjectSet
+    if (-not $after.ContainsKey($ObjectName)) {
+        throw "FAIL: $Message. Object is missing: $ObjectName"
+    }
+    Write-Host "PASS: $Message"
+}
+
+function Assert-ObjectRemoved {
+    param([string]$ObjectName, [string]$Message)
+    for ($attempt = 0; $attempt -lt 20; $attempt++) {
+        $after = Get-ObjectSet
+        if (-not $after.ContainsKey($ObjectName)) {
+            Write-Host "PASS: $Message"
+            return
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    throw "FAIL: $Message. Object still exists: $ObjectName"
+}
+
+function Open-ArxHandle {
+    param([string]$Path, [switch]$Directory)
+    return [ArxWin32]::Open($Path, [bool]($Directory.IsPresent))
+}
+
+function Read-ArxHandle {
+    param($Handle)
+    return [ArxWin32]::ReadAll($Handle)
+}
+
+function Write-ArxHandle {
+    param($Handle, [string]$Text)
+    [ArxWin32]::WriteAll($Handle, $Text)
+}
+
+function Close-ArxHandle {
+    param($Handle)
+    if ($null -ne $Handle) {
+        $Handle.Dispose()
+    }
+}
+
+function Write-ArxFile {
+    param([string]$Path, [string]$Text)
+    [System.IO.File]::WriteAllText($Path, $Text, $script:Utf8NoBom)
+}
+
+function Read-ArxFile {
+    param([string]$Path)
+    $handle = Open-ArxHandle -Path $Path
+    try {
+        return Read-ArxHandle -Handle $handle
+    }
+    finally {
+        Close-ArxHandle $handle
+    }
+}
+
+[System.IO.Directory]::CreateDirectory($testRoot) | Out-Null
+
+Write-Host "`n[1/4] Rename a file with two open handles"
+$oldPath = Join-Path $testRoot "old.txt"
+$newPath = Join-Path $testRoot "new.txt"
+Write-ArxFile $oldPath "before"
+$first = $null
+$second = $null
+try {
+    $first = Open-ArxHandle $oldPath
+    $second = Open-ArxHandle $oldPath
+    [ArxWin32]::Rename($first, $newPath, $false)
+
+    Assert-Equal -Actual (Read-ArxHandle $first) -Expected "before" `
+        -Message "First handle remains readable after rename"
+    Assert-Equal -Actual (Read-ArxHandle $second) -Expected "before" `
+        -Message "Second handle remains readable after rename"
+
+    Write-ArxHandle $second "after"
+    Assert-Equal -Actual (Read-ArxHandle $first) -Expected "after" `
+        -Message "Write through renamed handle is visible to another handle"
+    Assert-Equal -Actual (Read-ArxFile $newPath) -Expected "after" `
+        -Message "Renamed path contains the new contents"
+}
+finally {
+    Close-ArxHandle $first
+    Close-ArxHandle $second
+}
+
+Write-Host "`n[2/4] Rename a directory with a nested file handle open"
+$docsPath = Join-Path $testRoot "docs"
+$subPath = Join-Path $docsPath "sub"
+[System.IO.Directory]::CreateDirectory($subPath) | Out-Null
+$childPath = Join-Path $subPath "file.txt"
+Write-ArxFile $childPath "before-directory-rename"
+$archivePath = Join-Path $testRoot "archive"
+$child = $null
+$directory = $null
+try {
+    $child = Open-ArxHandle $childPath
+    $directory = Open-ArxHandle $docsPath -Directory
+    [ArxWin32]::Rename($directory, $archivePath, $false)
+    $movedPath = Join-Path $archivePath "sub\file.txt"
+
+    Assert-Equal -Actual (Read-ArxHandle $child) `
+        -Expected "before-directory-rename" `
+        -Message "Nested handle remains readable after parent directory rename"
+
+    Write-ArxHandle $child "after-directory-rename"
+    Assert-Equal -Actual (Read-ArxFile $movedPath) `
+        -Expected "after-directory-rename" `
+        -Message "Nested handle writes to the renamed directory location"
+}
+finally {
+    Close-ArxHandle $child
+    Close-ArxHandle $directory
+}
+
+Write-Host "`n[3/4] Replace a file while destination handles are open"
+$sourcePath = Join-Path $testRoot "source.txt"
+$targetPath = Join-Path $testRoot "target.txt"
+$beforeSource = Get-ObjectSet
+Write-ArxFile $sourcePath "source"
+$sourceObject = Get-NewObjectName -Before $beforeSource `
+    -Message "Source file creation"
+$beforeTarget = Get-ObjectSet
+Write-ArxFile $targetPath "destination"
+$targetObject = Get-NewObjectName -Before $beforeTarget `
+    -Message "Destination file creation"
+$sourceHandle = $null
+$oldTarget1 = $null
+$oldTarget2 = $null
+try {
+    $sourceHandle = Open-ArxHandle $sourcePath
+    $oldTarget1 = Open-ArxHandle $targetPath
+    $oldTarget2 = Open-ArxHandle $targetPath
+
+    [ArxWin32]::Rename($sourceHandle, $targetPath, $true)
+
+    Assert-Equal -Actual (Read-ArxHandle $oldTarget1) `
+        -Expected "destination" `
+        -Message "First old destination handle retains old contents"
+    Assert-Equal -Actual (Read-ArxHandle $oldTarget2) `
+        -Expected "destination" `
+        -Message "Second old destination handle retains old contents"
+    Assert-Equal -Actual (Read-ArxHandle $sourceHandle) -Expected "source" `
+        -Message "Source handle follows the replacement"
+    Assert-Equal -Actual (Read-ArxFile $targetPath) -Expected "source" `
+        -Message "Replacement path contains source contents"
+
+    Assert-ObjectPresent $sourceObject `
+        "Source encrypted object remains while its handle is open"
+    Assert-ObjectPresent $targetObject `
+        "Replacement retains the displaced encrypted object"
+
+    Close-ArxHandle $oldTarget1
+    $oldTarget1 = $null
+    Assert-ObjectPresent $targetObject `
+        "Object remains while one old destination handle is open"
+
+    Close-ArxHandle $oldTarget2
+    $oldTarget2 = $null
+    Assert-ObjectRemoved $targetObject `
+        "Object is reclaimed after the final old destination handle closes"
+}
+finally {
+    Close-ArxHandle $sourceHandle
+    Close-ArxHandle $oldTarget1
+    Close-ArxHandle $oldTarget2
+}
+
+Write-Host "`n[4/4] Delete a file with two open handles"
+$deletePath = Join-Path $testRoot "delete.txt"
+$beforeDeleteFile = Get-ObjectSet
+Write-ArxFile $deletePath "contents"
+$deleteObject = Get-NewObjectName -Before $beforeDeleteFile `
+    -Message "Delete test file creation"
+$deleteHandle1 = $null
+$deleteHandle2 = $null
+try {
+    $deleteHandle1 = Open-ArxHandle $deletePath
+    $deleteHandle2 = Open-ArxHandle $deletePath
+
+    [ArxWin32]::Delete($deleteHandle1)
+
+    Assert-PathMissing $deletePath "Deleted pathname is removed immediately"
+    Assert-Equal -Actual (Read-ArxHandle $deleteHandle1) `
+        -Expected "contents" `
+        -Message "First handle remains readable after delete"
+    Assert-Equal -Actual (Read-ArxHandle $deleteHandle2) `
+        -Expected "contents" `
+        -Message "Second handle remains readable after delete"
+    Assert-ObjectPresent $deleteObject `
+        "Deleted encrypted object remains while handles are open"
+
+    Close-ArxHandle $deleteHandle1
+    $deleteHandle1 = $null
+    Assert-ObjectPresent $deleteObject `
+        "Object remains after the first handle closes"
+
+    Close-ArxHandle $deleteHandle2
+    $deleteHandle2 = $null
+    Assert-ObjectRemoved $deleteObject `
+        "Object is reclaimed after the final handle closes"
+}
+finally {
+    Close-ArxHandle $deleteHandle1
+    Close-ArxHandle $deleteHandle2
+}
+
+Write-Host "`nAll Stage 3C manual checks passed."
+Write-Host "Test files remain under: $testRoot"

@@ -48,6 +48,22 @@ delete support from milestone 2.
 - Keep old encrypted objects available to already-open handles after unlink or
   replacement.
 
+## Windows POSIX rename requirement
+
+- The mount enables WinFsp's `SupportsPosixUnlinkRename` mode before creating
+  the filesystem. WinFsp 2022 (1.10) or newer and Windows 10 1607 or newer are
+  required for the extended POSIX unlink/rename APIs.
+- Legacy `MoveFile`/`File.Delete` calls can still be rejected while another
+  handle is open. POSIX-aware clients must use `FileRenameInfoEx` with
+  `FILE_RENAME_POSIX_SEMANTICS` (and `FILE_RENAME_REPLACE_IF_EXISTS` for
+  replacement), or `FileDispositionInfoEx` with
+  `FILE_DISPOSITION_POSIX_SEMANTICS` for delete.
+  All handles must permit `FILE_SHARE_DELETE`.
+- `tests/manual_stage3c.ps1` exercises these extended APIs, including a nested
+  file handle across a directory rename and final-handle-close object
+  reclamation. Restart an existing mount after updating the source so the new
+  volume flags take effect.
+
 ## Still intentionally unsupported
 
 - Moving a file or directory onto a non-empty directory.
@@ -63,19 +79,20 @@ delete support from milestone 2.
 1. Unmount the vault and back up the project and vault.
 2. Replace the project source with this build; do not replace or recreate the
    vault directory.
-3. Run `pip install -e .` if needed.
+3. On Windows, install WinFsp 2022 (1.10) or newer (including its developer
+   files) before running `pip install -e .` if needed. The `winfspy` and
+   `pywin32` dependencies are Windows-only.
 4. Run `python -m pytest -q` for the metadata, crypto/path, and callback-level
    handle-lifetime tests.
-5. Test on a disposable vault first:
-   - Create `V:\docs\a.txt` and write content.
-   - Open it and rename `V:\docs` to `V:\archive` through another handle.
-   - Confirm the original handle still reads and writes `archive\a.txt`.
-   - Replace a file while its destination is open and confirm the old handle
-     still reads the old contents.
-   - Delete a file with multiple handles open and confirm its encrypted object
-     remains until the final handle closes.
-   - Unmount and remount; confirm rename/delete results and logical identities
-     persist.
+5. On Windows, run the extended-API manual harness against a disposable vault:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\tests\manual_stage3c.ps1 `
+     -Mount "V:" -VaultObjects ".\Vault\objects"
+   ```
+6. Unmount and remount; confirm rename/delete results and logical identities
+   persist. Use the extended-API harness for open-handle cases: legacy
+   `MoveFile`/`File.Delete` calls can be rejected by Windows even when the
+   adapter's callback-level tests pass.
 
 The Python test suite and local callback smoke tests pass. Actual WinFsp driver
 integration still needs confirmation on the target Windows machine.

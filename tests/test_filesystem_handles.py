@@ -280,6 +280,114 @@ def test_peer_close_retries_a_deferred_delete(tmp_path):
     assert not object_path.exists()
 
 
+def test_mount_enables_posix_before_creating_filesystem(tmp_path, monkeypatch):
+    from app.filesystem import mount_vault
+
+    _ops, vault, data_key = make_operations(tmp_path)
+    events = []
+
+    class FakeFileSystem:
+        def __init__(self, _mountpoint, _operations, **_volume_params):
+            self._volume_params = object()
+            self._apply_volume_params()
+            self._create_file_system()
+
+        def _apply_volume_params(self):
+            events.append("volume-params")
+
+        def _create_file_system(self):
+            events.append("create")
+
+        def start(self):
+            events.append("start")
+
+    monkeypatch.setattr(
+        sys.modules["winfspy"], "FileSystem", FakeFileSystem, raising=False
+    )
+    monkeypatch.setattr(
+        "app.filesystem._check_posix_winfsp_support",
+        lambda: events.append("version"),
+    )
+    monkeypatch.setattr(
+        "app.filesystem._enable_posix_unlink_rename",
+        lambda _params: events.append("posix"),
+    )
+
+    mount_vault(vault, data_key, "V:")
+
+    assert events == ["volume-params", "version", "posix", "create", "start"]
+
+
+def test_posix_winfsp_version_check_rejects_old_driver(monkeypatch):
+    from app.filesystem import _check_posix_winfsp_support
+
+    class FakeFFI:
+        @staticmethod
+        def new(_type):
+            return [0]
+
+    class FakeLib:
+        @staticmethod
+        def FspVersion(version):
+            version[0] = 0x00010009  # WinFsp 1.9
+            return 0
+
+    monkeypatch.setattr(
+        sys.modules["winfspy.plumbing"], "ffi", FakeFFI(), raising=False
+    )
+    monkeypatch.setattr(
+        sys.modules["winfspy.plumbing"], "lib", FakeLib(), raising=False
+    )
+    monkeypatch.setattr(
+        sys.modules["winfspy.plumbing"], "nt_success", lambda result: result == 0,
+        raising=False,
+    )
+
+    with pytest.raises(RuntimeError, match="1.9"):
+        _check_posix_winfsp_support()
+
+
+def test_posix_volume_flag_preserves_existing_flags(monkeypatch):
+    from cffi import FFI
+
+    from app.filesystem import (
+        _POSIX_UNLINK_RENAME_FLAG,
+        _enable_posix_unlink_rename,
+    )
+
+    ffi = FFI()
+    ffi.cdef(
+        """
+        typedef struct {
+            uint16_t Version;
+            uint16_t SectorSize;
+            uint16_t SectorsPerAllocationUnit;
+            uint16_t MaxComponentLength;
+            uint64_t VolumeCreationTime;
+            uint32_t VolumeSerialNumber;
+            uint32_t TransactTimeout;
+            uint32_t IrpTimeout;
+            uint32_t IrpCapacity;
+            uint32_t FileInfoTimeout;
+            uint32_t Flags;
+            uint32_t Tail;
+        } TestVolumeParams;
+        """
+    )
+    monkeypatch.setattr(
+        sys.modules["winfspy.plumbing"], "ffi", ffi, raising=False
+    )
+    params = ffi.new("TestVolumeParams *")
+    params.Flags = 0x12345678
+    params.Tail = 0xAABBCCDD
+
+    _enable_posix_unlink_rename(params)
+    _enable_posix_unlink_rename(params)
+
+    assert params.Flags == 0x12345678 | _POSIX_UNLINK_RENAME_FLAG
+    assert params.Tail == 0xAABBCCDD
+
+
 def test_peer_mount_does_not_collect_an_open_handles_object(tmp_path):
     ops, vault, data_key = make_operations(tmp_path)
     source = create_file(ops, "source.txt", b"source")
