@@ -1670,12 +1670,74 @@ class ARXOperations(BaseFileSystemOperations):
             return None
 
 
+def _trace_winfsp_callbacks(operations):
+    """Log callback inputs and failures when a debug mount is requested."""
+    import reprlib
+    import sys
+
+    names = (
+        "create",
+        "open",
+        "get_security_by_name",
+        "rename",
+        "flush",
+        "set_delete",
+        "cleanup",
+        "close",
+    )
+    formatter = reprlib.Repr()
+    formatter.maxlevel = 2
+    formatter.maxstring = 160
+    formatter.maxlist = 8
+    formatter.maxdict = 8
+
+    for name in names:
+        callback = getattr(operations, name)
+
+        def traced(*args, _name=name, _callback=callback):
+            print(
+                f"ARX:{_name} enter args={formatter.repr(args)}",
+                file=sys.stderr,
+                flush=True,
+            )
+            try:
+                result = _callback(*args)
+            except Exception as exc:
+                status = getattr(exc, "value", None)
+                status_text = (
+                    f" NTSTATUS=0x{status & 0xFFFFFFFF:08X}"
+                    if isinstance(status, int)
+                    else ""
+                )
+                print(
+                    f"ARX:{_name} raise {type(exc).__name__}{status_text}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                raise
+            print(
+                f"ARX:{_name} return",
+                file=sys.stderr,
+                flush=True,
+            )
+            return result
+
+        setattr(operations, name, traced)
+
+
 def mount_vault(vault, data_key: bytes, mountpoint: str, debug: bool = False):
     """Create and start a writable WinFsp mount. Returns the FileSystem."""
     from winfspy import FileSystem
     from winfspy.plumbing.win32_filetime import filetime_now
 
+    if debug:
+        from winfspy import enable_debug_log
+
+        enable_debug_log()
+
     operations = ARXOperations(vault, data_key)
+    if debug:
+        _trace_winfsp_callbacks(operations)
 
     class PosixFileSystem(FileSystem):
         def _apply_volume_params(self):

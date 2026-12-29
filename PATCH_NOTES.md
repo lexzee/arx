@@ -63,6 +63,10 @@ delete support from milestone 2.
   file handle across a directory rename and final-handle-close object
   reclamation. Restart an existing mount after updating the source so the new
   volume flags take effect.
+- For a diagnostic rerun, mount with `arx mount ".\Vault" "V:" --debug`.
+  This sends WinFsp's debug log and `ARX:` callback entries/failures to the
+  mount console. The manual harness also prints the volume's POSIX support
+  flag before the first extended rename.
 
 ## Still intentionally unsupported
 

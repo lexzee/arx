@@ -92,6 +92,17 @@ public static class ArxWin32
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool FlushFileBuffers(SafeFileHandle fileHandle);
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetVolumeInformationByHandle(
+        SafeFileHandle fileHandle,
+        IntPtr volumeNameBuffer,
+        uint volumeNameSize,
+        IntPtr volumeSerialNumber,
+        IntPtr maximumComponentLength,
+        out uint fileSystemFlags,
+        IntPtr fileSystemNameBuffer,
+        uint fileSystemNameSize);
+
     private static Win32Exception Error(string operation, string path)
     {
         int error = Marshal.GetLastWin32Error();
@@ -114,6 +125,16 @@ public static class ArxWin32
         if (handle == new IntPtr(-1))
             throw Error("CreateFile", path);
         return new SafeFileHandle(handle, true);
+    }
+
+    public static uint GetFileSystemFlags(SafeFileHandle handle)
+    {
+        uint flags;
+        if (!GetVolumeInformationByHandle(
+            handle, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero,
+            out flags, IntPtr.Zero, 0))
+            throw Error("GetVolumeInformationByHandle", "handle");
+        return flags;
     }
 
     public static string ReadAll(SafeFileHandle handle)
@@ -333,6 +354,9 @@ $second = $null
 try {
     $first = Open-ArxHandle $oldPath
     $second = Open-ArxHandle $oldPath
+    $volumeFlags = [ArxWin32]::GetFileSystemFlags($first)
+    $posixSupported = ($volumeFlags -band 0x00000400) -ne 0
+    Write-Host ("Volume file-system flags: 0x{0:X8}; POSIX unlink/rename: {1}" -f $volumeFlags, $posixSupported)
     [ArxWin32]::Rename($first, $newPath, $false)
 
     Assert-Equal -Actual (Read-ArxHandle $first) -Expected "before" `
