@@ -65,8 +65,10 @@ delete support from milestone 2.
   remain valid until they are closed.
 - `tests/manual_stage3c.ps1` exercises these extended APIs, including a nested
   file handle across a directory rename and final-handle-close object
-  reclamation. Restart an existing mount after updating the source so the new
-  volume flags take effect.
+  reclamation. Its object assertions wait for a stable snapshot and the expected
+  written-generation size because file creation and handle disposal can return
+  before WinFsp finishes Cleanup/Close. Restart an existing mount after updating
+  the source so the new volume flags take effect.
 - For a diagnostic rerun, mount with `arx mount ".\Vault" "V:" --debug`.
   This sends WinFsp's debug log and `ARX:` callback entries/failures to the
   mount console. The manual harness also prints the volume's POSIX support

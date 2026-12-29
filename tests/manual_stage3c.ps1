@@ -276,31 +276,51 @@ function Assert-PathMissing {
 function Get-ObjectSet {
     $result = @{}
     Get-ChildItem -LiteralPath $VaultObjects -File | ForEach-Object {
-        $result[$_.Name] = $true
+        $result[$_.Name] = $_.Length
     }
     return $result
 }
 
 function Get-NewObjectName {
-    param($Before, [string]$Message)
+    param($Before, [string]$Message, [string]$Text)
     # File.WriteAllText can return before WinFsp finishes Cleanup/Close.  The
     # initial empty object and the first written generation may both exist
-    # during that window; the initial generation is reclaimed on final close.
+    # during that window.  These tests use small, single-chunk UTF-8 strings;
+    # encrypt_bytes emits 20 bytes for empty input and plaintext length + 40
+    # bytes for a nonempty object.  Wait for the written generation, not merely
+    # the first snapshot containing one new name.
+    $byteCount = [System.Text.Encoding]::UTF8.GetByteCount($Text)
+    $expectedSize = if ($byteCount -eq 0) { 20 } else { $byteCount + 40 }
+    $stableSnapshots = 0
+    $previous = $null
     for ($attempt = 0; $attempt -lt 100; $attempt++) {
         $after = Get-ObjectSet
         $newNames = @(
-            $after.Keys | Where-Object { -not $Before.ContainsKey($_) }
+            $after.Keys | Where-Object {
+                -not $Before.ContainsKey($_) -and $after[$_] -eq $expectedSize
+            }
         )
-        if ($newNames.Count -eq 1) {
+        $snapshot = @(
+            $after.Keys | Sort-Object | ForEach-Object { "$_=$($after[$_])" }
+        ) -join ','
+        if ($snapshot -ceq $previous) {
+            $stableSnapshots++
+        } else {
+            $stableSnapshots = 0
+            $previous = $snapshot
+        }
+        if ($newNames.Count -eq 1 -and $stableSnapshots -ge 2) {
             return $newNames[0]
         }
         Start-Sleep -Milliseconds 50
     }
     $after = Get-ObjectSet
     $newNames = @(
-        $after.Keys | Where-Object { -not $Before.ContainsKey($_) }
+        $after.Keys | Where-Object {
+            -not $Before.ContainsKey($_) -and $after[$_] -eq $expectedSize
+        }
     )
-    throw "FAIL: $Message. Expected one new object after close, found: $($newNames -join ', ')"
+    throw "FAIL: $Message. Expected one written object of size $expectedSize after close, found: $($newNames -join ', ')"
 }
 
 function Assert-ObjectPresent {
@@ -314,13 +334,14 @@ function Assert-ObjectPresent {
 
 function Assert-ObjectRemoved {
     param([string]$ObjectName, [string]$Message)
-    for ($attempt = 0; $attempt -lt 20; $attempt++) {
+    # WinFsp can complete the final Close after Dispose returns.
+    for ($attempt = 0; $attempt -lt 100; $attempt++) {
         $after = Get-ObjectSet
         if (-not $after.ContainsKey($ObjectName)) {
             Write-Host "PASS: $Message"
             return
         }
-        Start-Sleep -Milliseconds 100
+        Start-Sleep -Milliseconds 50
     }
     throw "FAIL: $Message. Object still exists: $ObjectName"
 }
@@ -430,11 +451,11 @@ $targetPath = Join-Path $testRoot "target.txt"
 $beforeSource = Get-ObjectSet
 Write-ArxFile $sourcePath "source"
 $sourceObject = Get-NewObjectName -Before $beforeSource `
-    -Message "Source file creation"
+    -Message "Source file creation" -Text "source"
 $beforeTarget = Get-ObjectSet
 Write-ArxFile $targetPath "destination"
 $targetObject = Get-NewObjectName -Before $beforeTarget `
-    -Message "Destination file creation"
+    -Message "Destination file creation" -Text "destination"
 $sourceHandle = $null
 $oldTarget1 = $null
 $oldTarget2 = $null
@@ -482,7 +503,7 @@ $deletePath = Join-Path $testRoot "delete.txt"
 $beforeDeleteFile = Get-ObjectSet
 Write-ArxFile $deletePath "contents"
 $deleteObject = Get-NewObjectName -Before $beforeDeleteFile `
-    -Message "Delete test file creation"
+    -Message "Delete test file creation" -Text "contents"
 $deleteHandle1 = $null
 $deleteHandle2 = $null
 try {
