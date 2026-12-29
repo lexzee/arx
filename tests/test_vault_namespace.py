@@ -1,0 +1,111 @@
+from copy import deepcopy
+from pathlib import Path
+
+import pytest
+
+from app.vault import Vault, VaultError
+
+
+def make_vault(tmp_path, monkeypatch, metadata):
+    vault = Vault.__new__(Vault)
+    vault.path = tmp_path
+    vault.objects_path = tmp_path / "objects"
+    vault.objects_path.mkdir()
+    state = {"metadata": deepcopy(metadata)}
+
+    monkeypatch.setattr(vault, "_load_metadata", lambda _key: deepcopy(state["metadata"]))
+    monkeypatch.setattr(vault, "_save_metadata", lambda value, _key: state.update(metadata=deepcopy(value)))
+    return vault, state
+
+
+def object_id(char):
+    return char * 32
+
+
+def test_rename_directory_moves_entire_subtree_and_explicit_dirs(tmp_path, monkeypatch):
+    first, second = object_id("a"), object_id("b")
+    metadata = {
+        "format": 1,
+        "objects": {"docs/a.txt": first, "docs/sub/b.txt": second},
+        "directories": ["docs", "docs/empty", "docs/sub"],
+    }
+    vault, state = make_vault(tmp_path, monkeypatch, metadata)
+
+    vault.rename_path("docs", "archive", b"key")
+
+    assert state["metadata"]["objects"] == {
+        "archive/a.txt": first,
+        "archive/sub/b.txt": second,
+    }
+    assert set(state["metadata"]["directories"]) == {
+        "archive", "archive/empty", "archive/sub"
+    }
+
+
+def test_rename_file_and_case_only_rename(tmp_path, monkeypatch):
+    file_id = object_id("c")
+    vault, state = make_vault(tmp_path, monkeypatch, {
+        "format": 1, "objects": {"Report.txt": file_id}, "directories": []
+    })
+
+    vault.rename_path("Report.txt", "report-final.txt", b"key")
+    assert state["metadata"]["objects"] == {"report-final.txt": file_id}
+
+    vault.rename_path("report-final.txt", "REPORT-FINAL.txt", b"key")
+    assert state["metadata"]["objects"] == {"REPORT-FINAL.txt": file_id}
+
+
+def test_rename_replacement_returns_displaced_object_id(tmp_path, monkeypatch):
+    source, target = object_id("d"), object_id("e")
+    vault, state = make_vault(tmp_path, monkeypatch, {
+        "format": 1,
+        "objects": {"source.txt": source, "target.txt": target},
+        "directories": [],
+    })
+
+    displaced = vault.rename_path("source.txt", "target.txt", b"key", True)
+
+    assert displaced == [target]
+    assert state["metadata"]["objects"] == {"target.txt": source}
+
+
+def test_delete_requires_empty_directory_and_collects_orphan(tmp_path, monkeypatch):
+    file_id = object_id("f")
+    vault, state = make_vault(tmp_path, monkeypatch, {
+        "format": 1,
+        "objects": {"folder/file.txt": file_id},
+        "directories": ["folder", "empty"],
+    })
+    encrypted_object = vault.objects_path / file_id
+    encrypted_object.write_bytes(b"encrypted")
+
+    with pytest.raises(VaultError, match="not empty"):
+        vault.delete_path("folder", b"key")
+
+    removed = vault.delete_path("folder/file.txt", b"key")
+    assert removed == file_id
+    assert encrypted_object.exists()  # keep old open handles safe
+
+    vault.delete_path("folder", b"key")
+    vault.delete_path("empty", b"key")
+    assert state["metadata"]["objects"] == {}
+    assert state["metadata"]["directories"] == []
+
+    assert vault.collect_orphan_objects(b"key") == 1
+    assert not encrypted_object.exists()
+
+
+def test_implicit_empty_directory_can_be_renamed_and_deleted(tmp_path, monkeypatch):
+    vault, state = make_vault(tmp_path, monkeypatch, {
+        "format": 1, "objects": {}, "directories": []
+    })
+
+    vault.rename_path("legacy-empty", "renamed-empty", b"key", allow_implicit_directory=True)
+    assert state["metadata"]["directories"] == ["renamed-empty"]
+
+    vault.delete_path("renamed-empty", b"key")
+    assert state["metadata"]["directories"] == []
+
+    # A live implicit directory can also disappear without a metadata entry.
+    vault.delete_path("implicit", b"key", allow_implicit_directory=True)
+    assert state["metadata"]["directories"] == []

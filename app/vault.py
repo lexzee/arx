@@ -1,0 +1,659 @@
+import json
+import os
+import shutil
+import uuid
+
+from pathlib import Path
+
+from .crypto import (
+    generate_data_key,
+    wrap_data_key,
+    unwrap_data_key,
+    encrypt_file,
+    decrypt_file,
+    VaultCryptoError,
+    encrypt_metadata,
+    decrypt_metadata,
+)
+
+from .state import (
+    initialise_secret,
+    read_attempts,
+    write_attempts,
+    clear_attempts,
+    MAX_FAILURES,
+    StateError,
+)
+
+from .paths import (
+    UnsafePathError,
+    validate_vault_name,
+    vault_name_collision_key,
+    validate_object_id,
+    validate_extraction_destination,
+)
+
+
+class VaultError(Exception):
+    pass
+
+
+class Vault:
+    def __init__(self, path: Path):
+        self.path = path
+        self.key_path = path / "vault.key"
+        self.objects_path = path / "objects"
+        # self.metadata_path = path / "metadata.json"
+        self.metadata_path = path / "metadata.enc"
+        self.vault_id_path = path / "vault.id"
+
+    @property
+    def vault_id(self) -> str:
+        return self.vault_id_path.read_text("utf-8").strip()
+
+    @classmethod
+    def create(cls, path: Path, password: str):
+        path = path.resolve()
+
+        if path.exists() and any(path.iterdir()):
+            raise VaultError("Destination directory is not empty")
+
+        path.mkdir(parents=True, exist_ok=True)
+
+        vault = cls(path)
+        vault.objects_path.mkdir(exist_ok=True)
+
+        vault_id = uuid.uuid4().hex
+        data_key = generate_data_key()
+
+        wrapped_key = wrap_data_key(password, data_key)
+
+        vault.key_path.write_bytes(wrapped_key)
+        vault.vault_id_path.write_text(vault_id, encoding="utf-8")
+
+        # vault.metadata_path.write_text(
+        #     json.dumps({
+        #         "format": 1,
+        #         "objects": {},
+        #     }),
+        #     encoding="utf-8",
+        # )
+        
+        vault.metadata_path.write_bytes(encrypt_metadata(
+            {
+                "format": 1,
+                "objects": {},
+                "directories": [],
+            },
+            data_key,
+            vault_id
+        ))
+
+        secret = initialise_secret()
+        write_attempts(vault_id, 0, secret)
+
+        return vault
+
+    def authenticate(self, password: str) -> bytes:
+        secret = initialise_secret()
+
+        try:
+            attempts = read_attempts(self.vault_id, secret)
+        except StateError as exc:
+            raise VaultError(str(exc)) from exc
+
+        if attempts >= MAX_FAILURES:
+            self.destroy()
+            raise VaultError("Vault destroyed after repeated failed attempts")
+
+        try:
+            wrapped_key = self.key_path.read_bytes()
+            data_key = unwrap_data_key(password, wrapped_key)
+
+        except (OSError, VaultCryptoError):
+            attempts += 1
+
+            if attempts >= MAX_FAILURES:
+                self.destroy()
+                raise VaultError(
+                    "Maximum failed attempts reached. Vault destruction triggered."
+                )
+
+            write_attempts(self.vault_id, attempts, secret)
+
+            remaining = MAX_FAILURES - attempts
+
+            raise VaultError(
+                f"Authentication failed. {remaining} attempt(s) remaining."
+            )
+
+        write_attempts(self.vault_id, 0, secret)
+
+        return data_key
+
+    def _load_metadata(self, data_key: bytes) -> dict:
+        try:
+            metadata = decrypt_metadata(
+                self.metadata_path.read_bytes(), data_key, self.vault_id
+            )
+        except (OSError, VaultCryptoError) as exc:
+            raise VaultError(f"Unable to read vault metadata: {exc}") from exc
+
+        if not isinstance(metadata, dict):
+            raise VaultError("Invalid vault metadata")
+        if not isinstance(metadata.get("objects"), dict):
+            raise VaultError("Invalid vault objects index")
+        if not isinstance(metadata.get("directories", []), list):
+            raise VaultError("Invalid vault directories index")
+        metadata.setdefault("directories", [])
+
+        metadata.setdefault("file_info", {})
+        if not isinstance(metadata["file_info"], dict):
+            raise VaultError("Invalid vault file information index")
+        return metadata
+
+    def _save_metadata(self, metadata: dict, data_key: bytes) -> None:
+        encrypted = encrypt_metadata(metadata, data_key, self.vault_id)
+        temporary = self.path / f".metadata-{uuid.uuid4().hex}.tmp"
+        try:
+            with temporary.open("xb") as file:
+                file.write(encrypted)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(temporary, self.metadata_path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    @staticmethod
+    def _all_names(metadata: dict) -> list[str]:
+        return list(metadata["objects"]) + list(metadata.get("directories", []))
+
+    def _assert_name_available(self, metadata: dict, name: str) -> None:
+        wanted = vault_name_collision_key(name)
+        for existing in self._all_names(metadata):
+            if vault_name_collision_key(existing) == wanted:
+                raise VaultError(f"Path already exists in vault: {existing}")
+
+    def _assert_parent_directory(self, metadata: dict, name: str) -> None:
+        parent = name.rpartition("/")[0]
+        if not parent:
+            return
+
+        directories = {
+            vault_name_collision_key(item)
+            for item in metadata.get("directories", [])
+        }
+        object_names = {
+            vault_name_collision_key(item)
+            for item in metadata["objects"]
+        }
+        # A parent directory may be implicit because it contains a file or
+        # explicit because it was created empty.
+        implicit_dirs = set()
+        for existing in self._all_names(metadata):
+            parts = existing.split("/")
+            for index in range(1, len(parts)):
+                implicit_dirs.add(vault_name_collision_key("/".join(parts[:index])))
+
+        parent_key = vault_name_collision_key(parent)
+        if parent_key in object_names:
+            raise VaultError(f"Parent path is a file: {parent}")
+        if parent_key not in directories and parent_key not in implicit_dirs:
+            raise VaultError(f"Parent directory does not exist: {parent}")
+
+    def create_file(self, relative_name: str, data_key: bytes) -> str:
+        from .crypto import encrypt_bytes
+
+        try:
+            name = validate_vault_name(relative_name)
+            metadata = self._load_metadata(data_key)
+            self._assert_name_available(metadata, name)
+            self._assert_parent_directory(metadata, name)
+            prefix = vault_name_collision_key(name) + "/"
+            if any(
+                vault_name_collision_key(existing).startswith(prefix)
+                for existing in self._all_names(metadata)
+            ):
+                raise VaultError(f"A directory already exists at this path: {name}")
+
+            object_id = uuid.uuid4().hex
+            destination = self.objects_path / object_id
+            encrypt_bytes(b"", destination, data_key)
+            try:
+                metadata["objects"][name] = object_id
+                self._save_metadata(metadata, data_key)
+            except Exception:
+                destination.unlink(missing_ok=True)
+                raise
+            return object_id
+        except UnsafePathError as exc:
+            raise VaultError(f"Unsafe vault path: {exc}") from exc
+
+    def create_directory(self, relative_name: str, data_key: bytes) -> None:
+        try:
+            name = validate_vault_name(relative_name)
+            metadata = self._load_metadata(data_key)
+            self._assert_name_available(metadata, name)
+            self._assert_parent_directory(metadata, name)
+            metadata.setdefault("directories", []).append(name)
+            self._save_metadata(metadata, data_key)
+        except UnsafePathError as exc:
+            raise VaultError(f"Unsafe vault path: {exc}") from exc
+
+    def replace_file_bytes(
+        self, relative_name: str, plaintext: bytes, data_key: bytes
+    ) -> str:
+        from .crypto import encrypt_bytes
+
+        try:
+            name = validate_vault_name(relative_name)
+            metadata = self._load_metadata(data_key)
+            old_value = metadata["objects"].get(name)
+            if old_value is None:
+                # Resolve a case-insensitive match, but retain the stored key.
+                wanted = vault_name_collision_key(name)
+                matches = [
+                    stored for stored in metadata["objects"]
+                    if vault_name_collision_key(stored) == wanted
+                ]
+                if not matches:
+                    raise VaultError(f"File does not exist in vault: {name}")
+                name = matches[0]
+                old_value = metadata["objects"][name]
+
+            old_id = old_value if isinstance(old_value, str) else old_value["id"]
+            old_id = validate_object_id(old_id)
+            new_id = uuid.uuid4().hex
+            destination = self.objects_path / new_id
+            encrypt_bytes(plaintext, destination, data_key)
+            try:
+                metadata["objects"][name] = new_id
+                self._save_metadata(metadata, data_key)
+            except Exception:
+                destination.unlink(missing_ok=True)
+                raise
+
+            # Metadata now points to the fully written replacement.
+            # (self.objects_path / old_id).unlink(missing_ok=True)
+            return new_id
+        except UnsafePathError as exc:
+            raise VaultError(f"Unsafe vault path: {exc}") from exc
+
+    def read_file_bytes(self, relative_name: str, data_key: bytes) -> bytes:
+        from .crypto import decrypt_bytes
+
+        try:
+            name = validate_vault_name(relative_name)
+            metadata = self._load_metadata(data_key)
+            object_value = metadata["objects"].get(name)
+            if object_value is None:
+                wanted = vault_name_collision_key(name)
+                matches = [
+                    stored for stored in metadata["objects"]
+                    if vault_name_collision_key(stored) == wanted
+                ]
+                if not matches:
+                    raise VaultError(f"File does not exist in vault: {name}")
+                object_value = metadata["objects"][matches[0]]
+            object_id = object_value if isinstance(object_value, str) else object_value["id"]
+            object_id = validate_object_id(object_id)
+            encrypted_path = self.objects_path / object_id
+            if not encrypted_path.is_file():
+                raise VaultError("Encrypted object is missing")
+            return decrypt_bytes(encrypted_path, data_key)
+        except UnsafePathError as exc:
+            raise VaultError(f"Unsafe vault path: {exc}") from exc
+
+
+
+    def rename_path(
+        self, old_relative_name: str, new_relative_name: str, data_key: bytes,
+        replace_existing: bool = False,
+        allow_implicit_directory: bool = False,
+    ) -> list[str]:
+        """Atomically rename a file or directory subtree in encrypted metadata.
+
+        Returns object IDs displaced by replacement. They are deliberately not
+        deleted here because an already-open WinFsp handle may still reference
+        the old encrypted object. Orphans are collected on the next mount.
+        """
+        try:
+            old_name = validate_vault_name(old_relative_name)
+            new_name = validate_vault_name(new_relative_name)
+            if vault_name_collision_key(old_name) == vault_name_collision_key(new_name):
+                # Case-only rename is valid; metadata still needs updating.
+                pass
+
+            metadata = self._load_metadata(data_key)
+            objects = metadata["objects"]
+            directories = metadata.setdefault("directories", [])
+            file_info = metadata.setdefault("file_info", {})
+            all_names = self._all_names(metadata)
+            old_key = vault_name_collision_key(old_name)
+            old_matches = [n for n in all_names if vault_name_collision_key(n) == old_key]
+            if not old_matches:
+                # A directory can be implicit when it contains descendants.
+                prefix = old_key + "/"
+                old_matches = [n for n in all_names if vault_name_collision_key(n).startswith(prefix)]
+                if not old_matches:
+                    if not allow_implicit_directory:
+                        raise VaultError(f"Path does not exist in vault: {old_name}")
+                    is_directory = True
+            else:
+                stored_root = old_matches[0]
+                is_directory = stored_root in directories or any(
+                    vault_name_collision_key(n).startswith(old_key + "/") for n in all_names
+                )
+
+            if is_directory and vault_name_collision_key(new_name).startswith(old_key + "/"):
+                raise VaultError("A directory cannot be moved into itself")
+
+            # Parent must exist and be a directory. Check against current metadata.
+            self._assert_parent_directory(metadata, new_name)
+
+            moving = [
+                n for n in all_names
+                if vault_name_collision_key(n) == old_key
+                or vault_name_collision_key(n).startswith(old_key + "/")
+            ]
+            moving_keys = {vault_name_collision_key(n) for n in moving}
+            new_key = vault_name_collision_key(new_name)
+            replacements = [
+                n for n in all_names
+                if (vault_name_collision_key(n) == new_key
+                    or vault_name_collision_key(n).startswith(new_key + "/"))
+                and vault_name_collision_key(n) not in moving_keys
+            ]
+            displaced_ids: list[str] = []
+            if replacements:
+                if not replace_existing:
+                    raise VaultError(f"Destination already exists: {new_name}")
+                # Replacement is intentionally conservative: only a file may
+                # replace a file, or an empty directory an empty directory.
+                source_is_file = old_key in {vault_name_collision_key(n) for n in objects}
+                dest_exact = next((n for n in replacements if vault_name_collision_key(n) == new_key), None)
+                dest_is_file = dest_exact is not None and dest_exact in objects
+                if source_is_file:
+                    if not dest_is_file or len(replacements) != 1:
+                        raise VaultError("A file can only replace an existing file")
+                else:
+                    if dest_is_file or len(replacements) != 1 or any(
+                        vault_name_collision_key(n).startswith(new_key + "/") for n in all_names
+                    ):
+                        raise VaultError("Destination directory is not empty or has a different type")
+                for item in replacements:
+                    value = objects.pop(item, None)
+                    if value is not None:
+                        object_id = value if isinstance(value, str) else value["id"]
+                        displaced_ids.append(validate_object_id(object_id))
+                    directories[:] = [d for d in directories if d != item]
+                    file_info.pop(item, None)
+            
+            moved_info = [
+                (name, file_info.pop(name))
+                for name in list(file_info)
+                if vault_name_collision_key(name) in moving_keys
+            ]
+
+            # Remove moved entries then add their remapped names.
+            moved_objects = [(n, objects.pop(n)) for n in list(objects) if vault_name_collision_key(n) in moving_keys]
+            moved_directories = [n for n in list(directories) if vault_name_collision_key(n) in moving_keys]
+            directories[:] = [n for n in directories if vault_name_collision_key(n) not in moving_keys]
+            for old_item, value in moved_objects:
+                suffix = old_item[len(old_name):]
+                target = new_name + suffix
+                if any(vault_name_collision_key(x) == vault_name_collision_key(target) for x in self._all_names(metadata)):
+                    raise VaultError(f"Rename would collide with existing path: {target}")
+                objects[target] = value
+            for old_item in moved_directories:
+                suffix = old_item[len(old_name):]
+                target = new_name + suffix
+                if any(vault_name_collision_key(x) == vault_name_collision_key(target) for x in self._all_names(metadata)):
+                    raise VaultError(f"Rename would collide with existing path: {target}")
+                directories.append(target)
+            
+            for old_item, value in moved_info:
+                suffix = old_item[len(old_name):]
+                target = new_name + suffix
+                file_info[target] = value
+            
+            if allow_implicit_directory and not moving:
+                directories.append(new_name)
+
+            self._save_metadata(metadata, data_key)
+            return displaced_ids
+        except UnsafePathError as exc:
+            raise VaultError(f"Unsafe vault path: {exc}") from exc
+
+    def delete_path(
+        self, relative_name: str, data_key: bytes, *, allow_implicit_directory: bool = False
+    ) -> str | None:
+        """Remove a file or empty directory from metadata; retain object as orphan.
+
+        Encrypted object cleanup is deferred until the next mount so outstanding
+        file handles remain readable after unlink.
+        """
+        try:
+            name = validate_vault_name(relative_name)
+            metadata = self._load_metadata(data_key)
+            file_info = metadata.setdefault("file_info", {})
+            wanted = vault_name_collision_key(name)
+            stored = next((n for n in self._all_names(metadata) if vault_name_collision_key(n) == wanted), None)
+            if stored is None and not allow_implicit_directory:
+                raise VaultError(f"Path does not exist in vault: {name}")
+
+            if any(vault_name_collision_key(n).startswith(wanted + "/") for n in self._all_names(metadata)):
+                raise VaultError("Directory is not empty")
+
+            object_value = metadata["objects"].pop(stored, None) if stored is not None else None
+            if stored is not None:
+                metadata["directories"] = [d for d in metadata["directories"] if d != stored]
+                
+            if stored is not None:
+                file_info.pop(stored, None)
+                
+            self._save_metadata(metadata, data_key)
+            if object_value is None:
+                return None
+            object_id = object_value if isinstance(object_value, str) else object_value["id"]
+            return validate_object_id(object_id)
+        except UnsafePathError as exc:
+            raise VaultError(f"Unsafe vault path: {exc}") from exc
+
+    def collect_orphan_objects(self, data_key: bytes) -> int:
+        """Delete encrypted object files not referenced by authenticated metadata."""
+        metadata = self._load_metadata(data_key)
+        referenced = set()
+        for value in metadata["objects"].values():
+            object_id = value if isinstance(value, str) else value["id"]
+            referenced.add(validate_object_id(object_id))
+        removed = 0
+        for path in self.objects_path.iterdir():
+            if path.is_file() and path.name not in referenced:
+                try:
+                    validate_object_id(path.name)
+                except ValueError:
+                    continue
+                path.unlink(missing_ok=True)
+                removed += 1
+        return removed
+
+    def add_file(self, source: Path, relative_name: str, data_key: bytes):
+        source = Path(source).resolve()
+
+        if not source.is_file():
+            raise VaultError("Source must be a file")
+
+        try:
+            relative_name = validate_vault_name(relative_name)
+
+            metadata = decrypt_metadata(
+                self.metadata_path.read_bytes(),
+                data_key,
+                self.vault_id,
+            )
+
+            if not isinstance(metadata, dict):
+                raise VaultError("Invalid vault metadata")
+
+            objects = metadata.get("objects")
+
+            if not isinstance(objects, dict):
+                raise VaultError("Invalid objects index")
+
+            # Reject duplicate names, including case-insensitive collisions.
+            new_key = vault_name_collision_key(relative_name)
+
+            for existing_name in objects:
+                existing_key = vault_name_collision_key(existing_name)
+
+                if existing_key == new_key:
+                    raise VaultError(
+                        f"File already exists in vault: {existing_name}"
+                    )
+
+            object_id = uuid.uuid4().hex
+            destination = self.objects_path / object_id
+
+            encrypt_file(source, destination, data_key)
+
+            try:
+                objects[relative_name] = object_id
+
+                encrypted_metadata = encrypt_metadata(
+                    metadata,
+                    data_key,
+                    self.vault_id,
+                )
+
+                temporary = self.metadata_path.with_suffix(".tmp")
+
+                try:
+                    with temporary.open("xb") as file:
+                        file.write(encrypted_metadata)
+                        file.flush()
+                        os.fsync(file.fileno())
+
+                    os.replace(temporary, self.metadata_path)
+
+                finally:
+                    temporary.unlink(missing_ok=True)
+
+            except Exception:
+                destination.unlink(missing_ok=True)
+                raise
+
+        except UnsafePathError as exc:
+            raise VaultError(f"Unsafe vault filename: {exc}") from exc
+
+
+    def extract_file(
+        self,
+        relative_name: str,
+        destination: Path,
+        data_key: bytes,
+    ):
+        try:
+            relative_name = validate_vault_name(relative_name)
+
+            metadata = decrypt_metadata(
+                self.metadata_path.read_bytes(),
+                data_key,
+                self.vault_id,
+            )
+
+            if not isinstance(metadata, dict):
+                raise VaultError("Invalid vault metadata")
+
+            objects = metadata.get("objects")
+
+            if not isinstance(objects, dict):
+                raise VaultError("Invalid objects index")
+
+            object_id = objects.get(relative_name)
+
+            if object_id is None:
+                raise VaultError("File does not exist in vault")
+
+            object_id = validate_object_id(object_id)
+
+            encrypted_file = self.objects_path / object_id
+
+            if not encrypted_file.is_file():
+                raise VaultError("Encrypted object is missing")
+
+            safe_destination = validate_extraction_destination(
+                Path(destination),
+                self.path,
+            )
+
+            decrypt_file(
+                encrypted_file,
+                safe_destination,
+                data_key,
+            )
+
+        except UnsafePathError as exc:
+            raise VaultError(f"Unsafe path: {exc}") from exc
+
+    def update_file_info(
+        self,
+        relative_name: str,
+        info: dict,
+        data_key: bytes,
+    ) -> None:
+        try:
+            name = validate_vault_name(relative_name)
+            metadata = self._load_metadata(data_key)
+
+            wanted = vault_name_collision_key(name)
+            
+            stored = next(
+                (
+                    key for key in self._all_names(metadata)
+                    if vault_name_collision_key(key) == wanted
+                ),
+                None,
+            )
+
+            if stored is None:
+                has_descendants = any(
+                    vault_name_collision_key(key).startswith(wanted + "/")
+                    for key in self._all_names(metadata)
+                )
+                if not has_descendants:
+                    raise VaultError(f"Path does not exist in vault: {name}")
+
+                stored = name
+
+            file_info = metadata.setdefault("file_info", {})
+            current = file_info.get(stored, {})
+            current.update(info)
+            file_info[stored] = current
+
+            self._save_metadata(metadata, data_key)
+
+        except UnsafePathError as exc:
+            raise VaultError(f"Unsafe vault path: {exc}") from exc
+
+    def destroy(self):
+        """
+        Best-effort logical destruction.
+
+        This does not guarantee forensic erasure on SSDs, snapshots,
+        backups, synchronised folders, or storage with wear levelling.
+        """
+        vault_id = None
+
+        try:
+            vault_id = self.vault_id
+        except OSError:
+            pass
+
+        if vault_id:
+            try:
+                clear_attempts(vault_id)
+            except OSError:
+                pass
+
+        shutil.rmtree(self.path, ignore_errors=True)

@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "arx"
+version = "0.1.0"
+description = "Encrypted virtual vault filesystem"
+requires-python = ">=3.11"
+dependencies = [
+    "cryptography>=44.0",
+    "argon2-cffi>=23.1",
+    "platformdirs>=4.2",
+    "pywin32>=312",
+    "winfspy>=3.12"
+]
+
+[project.scripts]
+arx = "app.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["app"]
+
+[tool.pytest.ini_options]
+pythonpath = ["app"]
