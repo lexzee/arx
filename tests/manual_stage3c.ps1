@@ -92,8 +92,8 @@ public static class ArxWin32
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool FlushFileBuffers(SafeFileHandle fileHandle);
 
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool GetVolumeInformationByHandle(
+    [DllImport("kernel32.dll", EntryPoint = "GetVolumeInformationByHandleW", SetLastError = true)]
+    private static extern bool GetVolumeInformationByHandleW(
         SafeFileHandle fileHandle,
         IntPtr volumeNameBuffer,
         uint volumeNameSize,
@@ -130,7 +130,7 @@ public static class ArxWin32
     public static uint GetFileSystemFlags(SafeFileHandle handle)
     {
         uint flags;
-        if (!GetVolumeInformationByHandle(
+        if (!GetVolumeInformationByHandleW(
             handle, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero,
             out flags, IntPtr.Zero, 0))
             throw Error("GetVolumeInformationByHandle", "handle");
