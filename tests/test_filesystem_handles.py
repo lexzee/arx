@@ -322,8 +322,11 @@ def test_posix_winfsp_version_check_rejects_old_driver(monkeypatch):
     from app.filesystem import _check_posix_winfsp_support
 
     class FakeFFI:
+        requested_types = []
+
         @staticmethod
         def new(_type):
+            FakeFFI.requested_types.append(_type)
             return [0]
 
     class FakeLib:
@@ -346,6 +349,8 @@ def test_posix_winfsp_version_check_rejects_old_driver(monkeypatch):
     with pytest.raises(RuntimeError, match="1.9"):
         _check_posix_winfsp_support()
 
+    assert FakeFFI.requested_types == ["PUINT32"]
+
 
 def test_posix_volume_flag_preserves_existing_flags(monkeypatch):
     from cffi import FFI
@@ -358,6 +363,8 @@ def test_posix_volume_flag_preserves_existing_flags(monkeypatch):
     ffi = FFI()
     ffi.cdef(
         """
+        typedef unsigned int UINT32;
+        typedef UINT32 *PUINT32;
         typedef struct {
             uint16_t Version;
             uint16_t SectorSize;

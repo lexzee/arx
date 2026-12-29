@@ -195,7 +195,9 @@ def _check_posix_winfsp_support() -> None:
     """Refuse to mount with a driver that cannot implement POSIX semantics."""
     from winfspy.plumbing import ffi, lib, nt_success
 
-    version = ffi.new("uint32_t *")
+    # Use the binding's own typedef: CFFI does not treat a separately spelled
+    # uint32_t pointer as interchangeable with PUINT32 at a function call.
+    version = ffi.new("PUINT32")
     try:
         result = lib.FspVersion(version)
     except (AttributeError, OSError) as exc:
@@ -226,7 +228,7 @@ def _enable_posix_unlink_rename(volume_params) -> None:
     # Char-pointer arithmetic avoids adding another struct declaration to the
     # binding's CFFI instance.
     flags = ffi.cast(
-        "uint32_t *",
+        "PUINT32",
         ffi.cast("char *", volume_params) + _VOLUME_PARAMS_FLAGS_OFFSET,
     )
     flags[0] |= _POSIX_UNLINK_RENAME_FLAG
