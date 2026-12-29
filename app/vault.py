@@ -267,7 +267,10 @@ class Vault:
             destination = self.objects_path / new_id
             encrypt_bytes(plaintext, destination, data_key)
             try:
-                metadata["objects"][name] = new_id
+                if isinstance(old_value, dict):
+                    metadata["objects"][name] = {**old_value, "id": new_id}
+                else:
+                    metadata["objects"][name] = new_id
                 self._save_metadata(metadata, data_key)
             except Exception:
                 destination.unlink(missing_ok=True)
@@ -313,111 +316,172 @@ class Vault:
     ) -> list[str]:
         """Atomically rename a file or directory subtree in encrypted metadata.
 
-        Returns object IDs displaced by replacement. They are deliberately not
-        deleted here because an already-open WinFsp handle may still reference
-        the old encrypted object. Orphans are collected on the next mount.
+        The returned object IDs were displaced by replacement.  They are not
+        unlinked here: an open WinFsp handle may still be reading them.
         """
         try:
             old_name = validate_vault_name(old_relative_name)
             new_name = validate_vault_name(new_relative_name)
-            if vault_name_collision_key(old_name) == vault_name_collision_key(new_name):
-                # Case-only rename is valid; metadata still needs updating.
-                pass
+            old_key = vault_name_collision_key(old_name)
+            new_key = vault_name_collision_key(new_name)
 
             metadata = self._load_metadata(data_key)
             objects = metadata["objects"]
             directories = metadata.setdefault("directories", [])
             file_info = metadata.setdefault("file_info", {})
             all_names = self._all_names(metadata)
-            old_key = vault_name_collision_key(old_name)
-            old_matches = [n for n in all_names if vault_name_collision_key(n) == old_key]
-            if not old_matches:
-                # A directory can be implicit when it contains descendants.
-                prefix = old_key + "/"
-                old_matches = [n for n in all_names if vault_name_collision_key(n).startswith(prefix)]
-                if not old_matches:
-                    if not allow_implicit_directory:
-                        raise VaultError(f"Path does not exist in vault: {old_name}")
-                    is_directory = True
-            else:
-                stored_root = old_matches[0]
-                is_directory = stored_root in directories or any(
-                    vault_name_collision_key(n).startswith(old_key + "/") for n in all_names
+
+            def in_subtree(name: str, root_key: str) -> bool:
+                key = vault_name_collision_key(name)
+                return key == root_key or key.startswith(root_key + "/")
+
+            def remap(name: str) -> str:
+                # Remap by components, not by len(old_name).  Stored names may
+                # differ in case (or Unicode normalization) from the requested
+                # source name, while their suffix must remain byte-for-byte
+                # unchanged.
+                name_parts = name.split("/")
+                old_parts = old_name.split("/")
+                if len(name_parts) < len(old_parts):
+                    raise VaultError(f"Invalid rename source: {name}")
+                for index, part in enumerate(old_parts):
+                    if vault_name_collision_key(part) != vault_name_collision_key(
+                        name_parts[index]
+                    ):
+                        raise VaultError(f"Invalid rename source: {name}")
+                return validate_vault_name(
+                    "/".join([new_name, *name_parts[len(old_parts):]])
                 )
 
-            if is_directory and vault_name_collision_key(new_name).startswith(old_key + "/"):
+            old_matches = [n for n in all_names if in_subtree(n, old_key) and
+                           vault_name_collision_key(n) == old_key]
+            descendants = [n for n in all_names if in_subtree(n, old_key) and
+                           vault_name_collision_key(n) != old_key]
+            if old_matches:
+                stored_root = old_matches[0]
+                is_directory = stored_root in directories or bool(descendants)
+            elif descendants:
+                is_directory = True
+            elif allow_implicit_directory:
+                # Preserve the older support for an empty implicit directory.
+                is_directory = True
+            else:
+                raise VaultError(f"Path does not exist in vault: {old_name}")
+
+            if is_directory and new_key.startswith(old_key + "/"):
                 raise VaultError("A directory cannot be moved into itself")
 
-            # Parent must exist and be a directory. Check against current metadata.
             self._assert_parent_directory(metadata, new_name)
 
-            moving = [
-                n for n in all_names
-                if vault_name_collision_key(n) == old_key
-                or vault_name_collision_key(n).startswith(old_key + "/")
-            ]
+            moving = [n for n in all_names if in_subtree(n, old_key)]
             moving_keys = {vault_name_collision_key(n) for n in moving}
-            new_key = vault_name_collision_key(new_name)
             replacements = [
                 n for n in all_names
-                if (vault_name_collision_key(n) == new_key
-                    or vault_name_collision_key(n).startswith(new_key + "/"))
+                if in_subtree(n, new_key)
                 and vault_name_collision_key(n) not in moving_keys
             ]
+
             displaced_ids: list[str] = []
             if replacements:
                 if not replace_existing:
                     raise VaultError(f"Destination already exists: {new_name}")
-                # Replacement is intentionally conservative: only a file may
-                # replace a file, or an empty directory an empty directory.
-                source_is_file = old_key in {vault_name_collision_key(n) for n in objects}
-                dest_exact = next((n for n in replacements if vault_name_collision_key(n) == new_key), None)
+                source_is_file = any(
+                    vault_name_collision_key(n) == old_key for n in objects
+                )
+                dest_exact = next(
+                    (n for n in replacements
+                     if vault_name_collision_key(n) == new_key),
+                    None,
+                )
                 dest_is_file = dest_exact is not None and dest_exact in objects
                 if source_is_file:
                     if not dest_is_file or len(replacements) != 1:
                         raise VaultError("A file can only replace an existing file")
-                else:
-                    if dest_is_file or len(replacements) != 1 or any(
-                        vault_name_collision_key(n).startswith(new_key + "/") for n in all_names
-                    ):
-                        raise VaultError("Destination directory is not empty or has a different type")
+                elif (
+                    dest_is_file
+                    or len(replacements) != 1
+                    or any(
+                        vault_name_collision_key(n).startswith(new_key + "/")
+                        for n in all_names
+                    )
+                ):
+                    raise VaultError(
+                        "Destination directory is not empty or has a different type"
+                    )
+
                 for item in replacements:
                     value = objects.pop(item, None)
                     if value is not None:
-                        object_id = value if isinstance(value, str) else value["id"]
+                        object_id = (
+                            value if isinstance(value, str) else value["id"]
+                        )
                         displaced_ids.append(validate_object_id(object_id))
                     directories[:] = [d for d in directories if d != item]
-                    file_info.pop(item, None)
-            
+                    for info_name in list(file_info):
+                        if vault_name_collision_key(info_name) == vault_name_collision_key(item):
+                            file_info.pop(info_name, None)
+
+            # file_info can contain implicit parent directories which are not
+            # themselves present in objects/directories.  Move those records
+            # too, otherwise a remount loses their stable identity.
             moved_info = [
                 (name, file_info.pop(name))
                 for name in list(file_info)
+                if in_subtree(name, old_key)
+            ]
+            moved_objects = [
+                (name, objects.pop(name))
+                for name in list(objects)
                 if vault_name_collision_key(name) in moving_keys
             ]
+            moved_directories = [
+                name for name in list(directories)
+                if vault_name_collision_key(name) in moving_keys
+            ]
+            directories[:] = [
+                name for name in directories
+                if vault_name_collision_key(name) not in moving_keys
+            ]
 
-            # Remove moved entries then add their remapped names.
-            moved_objects = [(n, objects.pop(n)) for n in list(objects) if vault_name_collision_key(n) in moving_keys]
-            moved_directories = [n for n in list(directories) if vault_name_collision_key(n) in moving_keys]
-            directories[:] = [n for n in directories if vault_name_collision_key(n) not in moving_keys]
+            existing_keys = {
+                vault_name_collision_key(name)
+                for name in self._all_names(metadata)
+            }
+            target_keys: set[str] = set()
+
+            def reserve_target(target: str) -> None:
+                target_key = vault_name_collision_key(target)
+                if target_key in existing_keys or target_key in target_keys:
+                    raise VaultError(
+                        f"Rename would collide with existing path: {target}"
+                    )
+                target_keys.add(target_key)
+
             for old_item, value in moved_objects:
-                suffix = old_item[len(old_name):]
-                target = new_name + suffix
-                if any(vault_name_collision_key(x) == vault_name_collision_key(target) for x in self._all_names(metadata)):
-                    raise VaultError(f"Rename would collide with existing path: {target}")
+                target = remap(old_item)
+                reserve_target(target)
                 objects[target] = value
             for old_item in moved_directories:
-                suffix = old_item[len(old_name):]
-                target = new_name + suffix
-                if any(vault_name_collision_key(x) == vault_name_collision_key(target) for x in self._all_names(metadata)):
-                    raise VaultError(f"Rename would collide with existing path: {target}")
+                target = remap(old_item)
+                reserve_target(target)
                 directories.append(target)
-            
+
+            info_keys = {
+                vault_name_collision_key(name) for name in file_info
+            }
             for old_item, value in moved_info:
-                suffix = old_item[len(old_name):]
-                target = new_name + suffix
+                target = remap(old_item)
+                target_key = vault_name_collision_key(target)
+                if target_key in info_keys:
+                    raise VaultError(
+                        f"Rename would collide with existing path: {target}"
+                    )
                 file_info[target] = value
-            
+                info_keys.add(target_key)
+
             if allow_implicit_directory and not moving:
+                if new_key in existing_keys or new_key in target_keys:
+                    raise VaultError(f"Destination already exists: {new_name}")
                 directories.append(new_name)
 
             self._save_metadata(metadata, data_key)
@@ -430,8 +494,9 @@ class Vault:
     ) -> str | None:
         """Remove a file or empty directory from metadata; retain object as orphan.
 
-        Encrypted object cleanup is deferred until the next mount so outstanding
-        file handles remain readable after unlink.
+        The returned object ID is deliberately not unlinked here.  The WinFsp
+        adapter retires it after the final handle closes; mount-time orphan
+        collection remains a fallback for direct callers and earlier sessions.
         """
         try:
             name = validate_vault_name(relative_name)
@@ -449,9 +514,16 @@ class Vault:
             if stored is not None:
                 metadata["directories"] = [d for d in metadata["directories"] if d != stored]
                 
-            if stored is not None:
-                file_info.pop(stored, None)
-                
+            info_stored = next(
+                (
+                    key for key in file_info
+                    if vault_name_collision_key(key) == wanted
+                ),
+                None,
+            )
+            if info_stored is not None:
+                file_info.pop(info_stored, None)
+
             self._save_metadata(metadata, data_key)
             if object_value is None:
                 return None

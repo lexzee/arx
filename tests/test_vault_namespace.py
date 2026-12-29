@@ -109,3 +109,49 @@ def test_implicit_empty_directory_can_be_renamed_and_deleted(tmp_path, monkeypat
     # A live implicit directory can also disappear without a metadata entry.
     vault.delete_path("implicit", b"key", allow_implicit_directory=True)
     assert state["metadata"]["directories"] == []
+
+
+def test_rename_moves_implicit_file_info_and_preserves_identity(tmp_path, monkeypatch):
+    vault, state = make_vault(tmp_path, monkeypatch, {
+        "format": 1,
+        "objects": {"Docs/Sub/a.txt": object_id("1"), "Docs/root.txt": object_id("2")},
+        "directories": [],
+        "file_info": {
+            "Docs/Sub": {"identity": object_id("3")},
+            "Docs/Sub/a.txt": {"identity": object_id("4")},
+            "Docs/root.txt": {"identity": object_id("5")},
+        },
+    })
+
+    vault.rename_path("docs", "ARCHIVE", b"key")
+
+    assert state["metadata"]["objects"] == {
+        "ARCHIVE/Sub/a.txt": object_id("1"),
+        "ARCHIVE/root.txt": object_id("2"),
+    }
+    assert state["metadata"]["file_info"]["ARCHIVE/Sub"]["identity"] == object_id("3")
+    assert state["metadata"]["file_info"]["ARCHIVE/Sub/a.txt"]["identity"] == object_id("4")
+    assert "Docs/Sub" not in state["metadata"]["file_info"]
+
+    vault.rename_path("archive", "ArChIvE", b"key")
+    assert state["metadata"]["file_info"]["ArChIvE/Sub"]["identity"] == object_id("3")
+
+
+def test_case_insensitive_replacement_moves_source_info(tmp_path, monkeypatch):
+    vault, state = make_vault(tmp_path, monkeypatch, {
+        "format": 1,
+        "objects": {"Source.txt": object_id("6"), "Target.txt": object_id("7")},
+        "directories": [],
+        "file_info": {
+            "Source.txt": {"identity": object_id("8")},
+            "Target.txt": {"identity": object_id("9")},
+        },
+    })
+
+    displaced = vault.rename_path("source.txt", "TARGET.TXT", b"key", True)
+
+    assert displaced == [object_id("7")]
+    assert state["metadata"]["objects"] == {"TARGET.TXT": object_id("6")}
+    assert state["metadata"]["file_info"] == {
+        "TARGET.TXT": {"identity": object_id("8")}
+    }

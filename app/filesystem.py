@@ -8,14 +8,20 @@ from __future__ import annotations
 import hashlib
 import struct
 import threading
-from dataclasses import dataclass, replace, field
+import uuid
+import weakref
+from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from .crypto import CHUNK_SIZE, MAGIC, VaultCryptoError
-from .paths import validate_object_id, validate_vault_name
+from .crypto import CHUNK_SIZE, MAGIC, VaultCryptoError, decrypt_bytes
+from .paths import (
+    validate_object_id,
+    validate_vault_name,
+    vault_name_collision_key,
+)
 from .vault import VaultError
 
 try:
@@ -56,23 +62,23 @@ class VaultNode:
     change_time: int = 0
     attributes: int = 0
 
+    # ``identity`` is stable for the lifetime of a logical vault entry.  It is
+    # deliberately separate from ``object_id``: flushing a file creates a new
+    # encrypted object, while renaming a file must not create a new file.
+    # ``attached`` is false for a node removed from the live namespace by a
+    # replacement or delete.  Open handles retain that old node and its object.
+    identity: str | None = None
+    attached: bool = True
+    parent: VaultNode | None = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self):
+        if self.identity is None:
+            self.identity = uuid.uuid4().hex
+
     @property
     def name(self) -> str:
         return self.path.name
 
-
-# @dataclass
-# class OpenContext:
-#     node: VaultNode
-#     buffer: bytearray | None = None
-#     dirty: bool = False
-#     is_new: bool = False
-#     delete_processed: bool = False
-
-#     granted_access: int = 0
-#     closed: bool = False
-#     registered: bool = False
-#     registered_object_id: str | None = None
 
 @dataclass
 class FileWriteState:
@@ -82,12 +88,19 @@ class FileWriteState:
     object_id: str | None = None
     contexts: list = None
     retired_object_ids: set = None
+    identity: str | None = None
+    node: VaultNode | None = None
+    attached: bool = True
 
     def __post_init__(self):
         if self.contexts is None:
             self.contexts = []
         if self.retired_object_ids is None:
             self.retired_object_ids = set()
+        if self.identity is None:
+            self.identity = (
+                self.node.identity if self.node is not None else self.object_id
+            )
 
 
 @dataclass
@@ -154,6 +167,25 @@ def _canonical_windows_path(file_name: str) -> PureWindowsPath:
     return PureWindowsPath("\\") / PureWindowsPath(relative.replace("/", "\\"))
 
 
+def _remap_windows_path(
+    path: PureWindowsPath,
+    old_path: PureWindowsPath,
+    new_path: PureWindowsPath,
+) -> PureWindowsPath:
+    """Replace a path prefix without relying on its string length."""
+    old_parts = old_path.parts
+    path_parts = path.parts
+    if len(path_parts) < len(old_parts) or any(
+        left.casefold() != right.casefold()
+        for left, right in zip(old_parts, path_parts)
+    ):
+        raise VaultError(f"Path is outside rename subtree: {path}")
+    suffix = path_parts[len(old_parts):]
+    if not suffix:
+        return PureWindowsPath(new_path)
+    return PureWindowsPath(new_path).joinpath(*suffix)
+
+
 def _scan_encrypted_object(path: Path):
     """Validate the chunk framing and collect offsets without decrypting data."""
     offsets: list[int] = []
@@ -211,6 +243,12 @@ class ARXOperations(BaseFileSystemOperations):
 
     MAX_EDIT_SIZE = 64 * 1024 * 1024
 
+    # A vault can be mounted more than once in a process.  Keep weak references
+    # to active adapters so orphan collection and final-close reclamation do
+    # not invalidate handles belonging to a peer mount.
+    _active_instances = weakref.WeakSet()
+    _active_instances_lock = threading.RLock()
+
     def __init__(self, vault, data_key: bytes):
         super().__init__()
         self.vault = vault
@@ -227,18 +265,44 @@ class ARXOperations(BaseFileSystemOperations):
         self._folded_paths: dict[str, PureWindowsPath] = {
             str(self._root).casefold(): self._root
         }
-        # Unlinked encrypted objects from prior sessions are safe to collect now:
-        # no handles from a previous mount can still be open.
-        self.vault.collect_orphan_objects(data_key)
-        self._build_index(data_key)
-        self._volume_info = {
-            "total_size": max(1024**3, sum(n.file_size for n in self._nodes.values() if not n.is_directory)),
-            "free_size": max(0, 1024**3 - sum(n.file_size for n in self._nodes.values() if not n.is_directory)),
-            "volume_label": "ARX",
-        }
         self._open_handles: dict[str, int] = {}
         self._file_write_states: dict[str, FileWriteState] = {}
         self._pending_object_deletions: set[str] = set()
+
+        with self._active_instances_lock:
+            self._active_instances.add(self)
+        try:
+            # With no peer retaining an unlinked object, objects from prior
+            # sessions are safe to collect.  If a peer has pending objects,
+            # defer fallback cleanup rather than risking one of its handles.
+            peers = self._active_peers(self)
+            if not any(peer._pending_object_deletions for peer in peers):
+                self.vault.collect_orphan_objects(data_key)
+            self._build_index(data_key)
+            self._volume_info = {
+                "total_size": max(
+                    1024**3,
+                    sum(
+                        n.file_size
+                        for n in self._nodes.values()
+                        if not n.is_directory
+                    ),
+                ),
+                "free_size": max(
+                    0,
+                    1024**3
+                    - sum(
+                        n.file_size
+                        for n in self._nodes.values()
+                        if not n.is_directory
+                    ),
+                ),
+                "volume_label": "ARX",
+            }
+        except Exception:
+            with self._active_instances_lock:
+                self._active_instances.discard(self)
+            raise
 
     def _build_index(self, data_key: bytes) -> None:
         from .crypto import decrypt_metadata
@@ -296,6 +360,28 @@ class ARXOperations(BaseFileSystemOperations):
                     info[key] = value
                     changed = True
 
+            # Identities live in the existing file_info mapping rather than in
+            # the object index, so old metadata remains readable and object
+            # replacement does not change the logical file's identity.
+            identity = info.get("identity")
+            if identity is None:
+                identity = uuid.uuid4().hex
+                info["identity"] = identity
+                changed = True
+            else:
+                try:
+                    identity = validate_object_id(identity)
+                except ValueError as exc:
+                    raise VaultError(f"Invalid file identity: {identity!r}") from exc
+            owner = vault_name_collision_key(name)
+            previous_owner = identity_owners.get(identity)
+            if previous_owner is not None and previous_owner != owner:
+                raise VaultError(
+                    f"Duplicate logical identity in metadata: {identity}"
+                )
+            identity_owners[identity] = owner
+            node.identity = identity
+
             node.creation_time = int(info["creation_time"])
             node.last_access_time = int(info["last_access_time"])
             node.last_write_time = int(info["last_write_time"])
@@ -308,6 +394,7 @@ class ARXOperations(BaseFileSystemOperations):
                 node.attributes &= ~int(FILE_ATTRIBUTE.FILE_ATTRIBUTE_DIRECTORY)
 
         collision_keys: set[str] = set()
+        identity_owners: dict[str, str] = {}
 
         for stored_name, stored_value in objects.items():
             try:
@@ -421,6 +508,7 @@ class ARXOperations(BaseFileSystemOperations):
             self._nodes[win_path] = node
             self._folded_paths[key] = win_path
 
+        self._refresh_parent_links()
         if changed:
             self.vault._save_metadata(metadata, data_key)
 
@@ -456,45 +544,6 @@ class ARXOperations(BaseFileSystemOperations):
 
         return bool(mask & read_mask), bool(mask & write_mask)
 
-    # def _register_handle(self, context: OpenContext) -> None:
-    #     node = context.node
-
-    #     if node.is_directory or not node.object_id:
-    #         return
-
-    #     object_id = node.object_id
-
-    #     with self._lock:
-    #         self._open_handles[object_id] = (
-    #             self._open_handles.get(object_id, 0) + 1
-    #         )
-
-    #         context.registered_object_id = object_id
-    #         context.registered = True
-
-    # def _unregister_handle(self, context: OpenContext) -> None:
-    #     with self._lock:
-    #         if context.closed:
-    #             return
-
-    #         context.closed = True
-
-    #         if not context.registered:
-    #             return
-
-    #         object_id = context.registered_object_id
-
-    #         if object_id:
-    #             count = self._open_handles.get(object_id, 0)
-
-    #             if count <= 1:
-    #                 self._open_handles.pop(object_id, None)
-    #             else:
-    #                 self._open_handles[object_id] = count - 1
-
-    #         context.registered = False
-    #         context.registered_object_id = None
-
     def _register_handle(self, context: OpenContext) -> None:
         node = context.node
 
@@ -504,9 +553,14 @@ class ARXOperations(BaseFileSystemOperations):
         with self._lock:
             state = context.write_state or self._get_file_write_state(node)
             context.write_state = state
+            identity = node.identity or state.object_id
+            state.identity = identity
+            state.node = node
+            state.attached = node.attached
+            if state.object_id is None:
+                state.object_id = node.object_id
+            self._file_write_states[identity] = state
 
-            # if context not in state.contexts:
-            #     state.contexts.append(context)
             if all(item is not context for item in state.contexts):
                 state.contexts.append(context)
 
@@ -525,22 +579,19 @@ class ARXOperations(BaseFileSystemOperations):
                 return
 
             context.closed = True
-
             state = context.write_state
-            
-            # state.contexts[:] = [
-            #     item for item in state.contexts if item is not context
-            # ]
-            if state is not None and context in state.contexts:
-                state.contexts.remove(context)
 
+            if state is not None:
+                for index, item in enumerate(state.contexts):
+                    if item is context:
+                        del state.contexts[index]
+                        break
 
             if context.registered:
                 object_id = context.registered_object_id
 
                 if object_id:
                     count = self._open_handles.get(object_id, 0)
-
                     if count <= 1:
                         self._open_handles.pop(object_id, None)
                     else:
@@ -554,33 +605,25 @@ class ARXOperations(BaseFileSystemOperations):
             if state is not None:
                 self._release_retired_objects(state)
 
-    # def _retarget_handle_after_replace(
-    #     self,
-    #     context: OpenContext,
-    #     old_id: str,
-    #     new_id: str,
-    # ) -> None:
-    #     if not context.registered:
-    #         return
+            # A peer may have deferred one of our objects because this handle
+            # was its last reference.  Retry pending deletions now that the
+            # reference count has changed.
+            self._retry_pending_deletions(self)
 
-    #     with self._lock:
-    #         registered_id = context.registered_object_id
-
-    #         if registered_id != old_id:
-    #             return
-
-    #         count = self._open_handles.get(old_id, 0)
-
-    #         if count <= 1:
-    #             self._open_handles.pop(old_id, None)
-    #         else:
-    #             self._open_handles[old_id] = count - 1
-
-    #         self._open_handles[new_id] = (
-    #             self._open_handles.get(new_id, 0) + 1
-    #         )
-
-    #         context.registered_object_id = new_id
+    @classmethod
+    def _retry_pending_deletions(cls, source) -> None:
+        for instance in [source, *cls._active_peers(source)]:
+            try:
+                pending = list(instance._pending_object_deletions)
+            except RuntimeError:
+                continue
+            for object_id in pending:
+                try:
+                    instance._delete_object_if_unreferenced(object_id)
+                except RuntimeError:
+                    # A concurrently changing peer state is retried on a
+                    # subsequent close or mount; never risk premature cleanup.
+                    continue
 
     def _retarget_shared_state_after_replace(
         self,
@@ -595,34 +638,61 @@ class ARXOperations(BaseFileSystemOperations):
             raise VaultError("Missing shared file write state")
 
         with self._lock:
-            # Keep the old encrypted object until every handle using this
-            # shared state has closed.
+            # The old generation remains pending until the last handle in this
+            # logical file state closes.  This is intentionally stronger than
+            # merely keeping it alive during the metadata update.
             state.retired_object_ids.add(old_id)
             self._pending_object_deletions.add(old_id)
 
-            # All handles sharing this state now use the replacement object.
-            old_count = self._open_handles.pop(old_id, 0)
-            if old_count:
-                self._open_handles[new_id] = (
-                    self._open_handles.get(new_id, 0) + old_count
-                )
+            # Rebind every registered handle to the new encrypted generation.
+            # Handles are rebound individually so an unusual partially-open
+            # state cannot leave a stale reference count behind.
+            for handle in state.contexts:
+                if not handle.registered:
+                    continue
+                registered_id = handle.registered_object_id
+                if registered_id != new_id:
+                    if registered_id:
+                        count = self._open_handles.get(registered_id, 0)
+                        if count <= 1:
+                            self._open_handles.pop(registered_id, None)
+                        else:
+                            self._open_handles[registered_id] = count - 1
+                    self._open_handles[new_id] = (
+                        self._open_handles.get(new_id, 0) + 1
+                    )
+                handle.registered_object_id = new_id
 
             state.object_id = new_id
+            state.node = context.node
+            state.attached = context.node.attached
+            identity = state.identity or context.node.identity
+            state.identity = identity
 
-            if self._file_write_states.get(old_id) is state:
-                self._file_write_states.pop(old_id, None)
+            # Older stages keyed this map by object ID.  Remove any such key
+            # while retaining the stable-identity key used by this stage.
+            for key, value in list(self._file_write_states.items()):
+                if value is state and key != identity:
+                    self._file_write_states.pop(key, None)
+            self._file_write_states[identity] = state
 
-            self._file_write_states[new_id] = state
-
+            # Open contexts and the namespace share VaultNode instances.  Use
+            # identity-based de-duplication anyway so this remains safe if a
+            # caller supplies a snapshot node.
+            nodes = {}
             for handle in state.contexts:
-                if handle.registered:
-                    handle.registered_object_id = new_id
-
-                self._refresh_file_node(handle.node, new_id, size)
-
-            namespace_node = self._nodes.get(context.node.path)
+                nodes[id(handle.node)] = handle.node
+            namespace_node = next(
+                (
+                    node for node in self._nodes.values()
+                    if node.identity == context.node.identity
+                ),
+                None,
+            )
             if namespace_node is not None:
-                self._refresh_file_node(namespace_node, new_id, size)
+                nodes[id(namespace_node)] = namespace_node
+            for node in nodes.values():
+                self._refresh_file_node(node, new_id, size)
 
     @staticmethod
     def _require_read(context: OpenContext) -> None:
@@ -662,11 +732,18 @@ class ARXOperations(BaseFileSystemOperations):
 
 
     @staticmethod
-    def _index_number(path: PureWindowsPath) -> int:
+    def _index_number(node_or_path) -> int:
+        # A Windows file index identifies the logical entry, not its current
+        # pathname.  In particular it must not change after a rename.
+        if isinstance(node_or_path, VaultNode):
+            path = node_or_path.path
+            identity = node_or_path.identity
+        else:
+            path = node_or_path
+            identity = None
+        key = identity or str(path).casefold()
         return int.from_bytes(
-            hashlib.sha256(
-                str(path).casefold().encode("utf-8")
-            ).digest()[:8],
+            hashlib.sha256(key.encode("utf-8")).digest()[:8],
             "little",
         )
 
@@ -683,18 +760,21 @@ class ARXOperations(BaseFileSystemOperations):
             "last_access_time": node.last_access_time,
             "last_write_time": node.last_write_time,
             "change_time": node.change_time,
-            "index_number": self._index_number(node.path),
+            "index_number": self._index_number(node),
         }
 
     def _store_node_info(self, node: VaultNode) -> None:
         if node.path == self._root:
             return
+        if not node.attached:
+            raise VaultError("Cannot update metadata for a detached node")
 
         relative_name = node.path.relative_to(self._root).as_posix()
 
         self.vault.update_file_info(
             relative_name,
             {
+                "identity": node.identity,
                 "creation_time": node.creation_time,
                 "last_access_time": node.last_access_time,
                 "last_write_time": node.last_write_time,
@@ -740,50 +820,77 @@ class ARXOperations(BaseFileSystemOperations):
         self._store_node_info(node)
 
     def _get_file_write_state(self, node: VaultNode) -> FileWriteState:
-        object_id = node.object_id
-
-        if not object_id:
+        if not node.object_id:
             raise VaultError("File has no encrypted object")
 
-        state = self._file_write_states.get(object_id)
+        # Object IDs identify encrypted generations and change on every flush.
+        # The logical identity remains stable across flushes, renames, and
+        # replacement of a different file at the same pathname.
+        identity = node.identity or node.object_id
+        state = self._file_write_states.get(identity)
 
         if state is None:
-            state = FileWriteState(object_id=object_id)
-            self._file_write_states[object_id] = state
+            state = FileWriteState(
+                object_id=node.object_id,
+                identity=identity,
+                node=node,
+                attached=node.attached,
+            )
+            self._file_write_states[identity] = state
+        else:
+            state.node = node
+            state.attached = node.attached
 
         return state
 
 
-    # def _delete_object_if_unreferenced(self, object_id: str) -> None:
-    #     if self._open_handles.get(object_id, 0) > 0:
-    #         return
-
-    #     if object_id not in self._pending_object_deletions:
-    #         return
-
-    #     (self.vault.objects_path / object_id).unlink(missing_ok=True)
-    #     self._pending_object_deletions.discard(object_id)
-
     def _delete_object_if_unreferenced(self, object_id: str) -> None:
         if self._open_handles.get(object_id, 0) > 0:
             return
-
-        # A retired object belonging to a shared state stays available
-        # until every handle in that state has closed.
-        for state in self._file_write_states.values():
-            if (
-                object_id in state.retired_object_ids
-                and state.contexts
-            ):
-                return
-
         if object_id not in self._pending_object_deletions:
             return
 
-        (self.vault.objects_path / object_id).unlink(missing_ok=True)
+        # Never collect an object that is still the current generation of a
+        # live namespace entry, even if metadata and the in-memory index are
+        # temporarily out of sync during an operation.
+        if any(
+            node.attached
+            and not node.is_directory
+            and node.object_id == object_id
+            for node in list(self._nodes.values())
+        ):
+            return
+
+        # A state keeps all of its retired generations until its final handle
+        # closes.  This also covers a detached node whose current object was
+        # retired by replacement or deletion.
+        for state in list(self._file_write_states.values()):
+            if not state.contexts:
+                continue
+            if (
+                state.object_id == object_id
+                or object_id in state.retired_object_ids
+            ):
+                return
+
+        if self._object_has_peer_reference(self, object_id):
+            return
+
+        try:
+            object_id = validate_object_id(object_id)
+        except ValueError:
+            return
+        try:
+            (self.vault.objects_path / object_id).unlink(missing_ok=True)
+        except OSError:
+            # Windows can transiently deny deletion while another thread has
+            # the object open.  Keep it pending for a later close or mount.
+            return
         self._pending_object_deletions.discard(object_id)
 
     def _retire_object(self, object_id: str, state: FileWriteState | None = None):
+        if not object_id:
+            return
         self._pending_object_deletions.add(object_id)
 
         if state is not None:
@@ -791,19 +898,20 @@ class ARXOperations(BaseFileSystemOperations):
 
         self._delete_object_if_unreferenced(object_id)
 
+    def _detach_node(self, node: VaultNode) -> None:
+        """Detach a replaced/deleted node without invalidating its handles."""
+        node.attached = False
+        state = self._file_write_states.get(node.identity)
+        if state is not None:
+            state.attached = False
+            # Uncommitted data must not turn into writes to a replacement at
+            # the same pathname.  Reads fall back to the retained old object.
+            state.buffer = None
+            state.dirty = False
+            state.is_new = False
+        if node.object_id:
+            self._retire_object(node.object_id, state)
 
-    # def _release_retired_objects(self, state: FileWriteState) -> None:
-    #     if state.contexts:
-    #         return
-
-    #     for object_id in tuple(state.retired_object_ids):
-    #         self._pending_object_deletions.add(object_id)
-    #         self._delete_object_if_unreferenced(object_id)
-
-    #     state.retired_object_ids.clear()
-
-    #     if state.object_id:
-    #         self._file_write_states.pop(state.object_id, None)
 
     def _release_retired_objects(self, state: FileWriteState) -> None:
         if state.contexts:
@@ -815,6 +923,10 @@ class ARXOperations(BaseFileSystemOperations):
 
         state.retired_object_ids.clear()
 
+        identity = state.identity
+        if identity and self._file_write_states.get(identity) is state:
+            self._file_write_states.pop(identity, None)
+        # Compatibility with states created by an earlier stage.
         if (
             state.object_id
             and self._file_write_states.get(state.object_id) is state
@@ -833,6 +945,31 @@ class ARXOperations(BaseFileSystemOperations):
             self._security.size,
         )
 
+    def _refresh_parent_links(self) -> None:
+        for node in self._nodes.values():
+            if node.path == self._root:
+                node.parent = None
+                continue
+            parent_path = self._folded_paths.get(
+                str(node.path.parent).casefold()
+            )
+            node.parent = (
+                self._nodes.get(parent_path) if parent_path is not None else None
+            )
+
+    def _is_attached(self, node: VaultNode) -> bool:
+        if not node.attached:
+            return False
+        actual_path = self._folded_paths.get(str(node.path).casefold())
+        return (
+            actual_path is not None
+            and self._nodes[actual_path].identity == node.identity
+        )
+
+    def _require_attached(self, context: OpenContext) -> None:
+        if not self._is_attached(context.node):
+            raise NTStatusAccessDenied()
+
     def open(self, file_name, create_options, granted_access):
         with self._lock:
             path = _canonical_windows_path(file_name)
@@ -842,19 +979,19 @@ class ARXOperations(BaseFileSystemOperations):
             if actual_path is None:
                 raise NTStatusObjectNameNotFound()
 
-            original = self._nodes[actual_path]
+            # Share the logical node, not a path-based snapshot.  Renaming a
+            # node therefore updates every existing handle, including handles
+            # for children of a renamed directory.  Replacement removes the
+            # old node from the namespace instead of mutating that shared node.
+            node = self._nodes[actual_path]
 
-            if not original.is_directory:
-                if original.attributes & int(
+            if not node.is_directory:
+                if node.attributes & int(
                     FILE_ATTRIBUTE.FILE_ATTRIBUTE_READONLY
                 ):
                     _, can_write = self._access_flags(granted_access)
                     if can_write:
                         raise NTStatusAccessDenied()
-
-            # A handle gets its own node snapshot. A later rename or replacement
-            # won't silently change the object this handle refers to.
-            node = replace(original)
 
             state = None if node.is_directory else self._get_file_write_state(node)
 
@@ -882,6 +1019,47 @@ class ARXOperations(BaseFileSystemOperations):
     def get_security(self, file_context):
         return self._security
 
+    @classmethod
+    def _active_peers(cls, source) -> list:
+        try:
+            vault_key = str(source.vault.path.resolve())
+        except (OSError, AttributeError):
+            vault_key = str(source.vault.path)
+        with cls._active_instances_lock:
+            instances = list(cls._active_instances)
+        peers = []
+        for instance in instances:
+            if instance is source:
+                continue
+            try:
+                peer_key = str(instance.vault.path.resolve())
+            except (OSError, AttributeError):
+                peer_key = str(instance.vault.path)
+            if peer_key == vault_key:
+                peers.append(instance)
+        return peers
+
+    @classmethod
+    def _object_has_peer_reference(cls, source, object_id: str) -> bool:
+        for peer in cls._active_peers(source):
+            try:
+                # Snapshot peer dictionaries without taking their locks.  A
+                # concurrent peer operation must conservatively postpone
+                # collection rather than cause a dictionary-size error.
+                open_count = peer._open_handles.get(object_id, 0)
+                states = list(peer._file_write_states.values())
+            except RuntimeError:
+                return True
+            if open_count > 0:
+                return True
+            for state in states:
+                if state.contexts and (
+                    state.object_id == object_id
+                    or object_id in state.retired_object_ids
+                ):
+                    return True
+        return False
+
     def read_directory(self, file_context, marker):
         node = file_context.node
         if not node.is_directory:
@@ -889,14 +1067,18 @@ class ARXOperations(BaseFileSystemOperations):
 
         entries = []
         if node.path != self._root:
-            parent_path = self._folded_paths.get(str(node.path.parent).casefold())
-            parent = self._nodes[parent_path] if parent_path else self._nodes[self._root]
             entries.append({"file_name": ".", **self._file_info(node)})
-            entries.append({"file_name": "..", **self._file_info(parent)})
+            if node.parent is not None:
+                entries.append({"file_name": "..", **self._file_info(node.parent)})
 
+        # Parent links are logical identities.  A replacement at the same
+        # pathname has a different identity and therefore cannot leak its
+        # children into a detached directory handle.
         children = [
-            child for path, child in self._nodes.items()
-            if path != node.path and str(path.parent).casefold() == str(node.path).casefold()
+            child for child in self._nodes.values()
+            if child is not node
+            and child.parent is not None
+            and child.parent.identity == node.identity
         ]
         entries.extend(
             {"file_name": child.name, **self._file_info(child)}
@@ -916,11 +1098,29 @@ class ARXOperations(BaseFileSystemOperations):
         parent = file_context.node
         if not parent.is_directory:
             raise NTStatusNotADirectory()
-        child_path = parent.path / file_name
-        actual_path = self._folded_paths.get(str(child_path).casefold())
-        if actual_path is None:
+
+        if self._is_attached(parent):
+            # Preserve support for WinFsp's relative nested-name form.
+            child_path = parent.path / file_name
+            actual_path = self._folded_paths.get(str(child_path).casefold())
+            if actual_path is not None:
+                child = self._nodes[actual_path]
+                return {"file_name": child.name, **self._file_info(child)}
+
+        # A detached directory can only be empty under the supported delete /
+        # replacement rules, but identity-based lookup is safe if older
+        # metadata ever leaves children attached to that old node.
+        child = next(
+            (
+                candidate for candidate in self._nodes.values()
+                if candidate.parent is not None
+                and candidate.parent.identity == parent.identity
+                and candidate.name.casefold() == file_name.casefold()
+            ),
+            None,
+        )
+        if child is None:
             raise NTStatusObjectNameNotFound()
-        child = self._nodes[actual_path]
         return {"file_name": child.name, **self._file_info(child)}
 
     def read(self, file_context, offset: int, length: int) -> bytes:
@@ -996,8 +1196,13 @@ class ARXOperations(BaseFileSystemOperations):
             if node.file_size > self.MAX_EDIT_SIZE:
                 raise NTStatusAccessDenied()
             try:
+                # Decrypt the node's own object, not the object currently at
+                # node.path.  The latter may belong to a replacement after a
+                # rename, or may no longer exist after deletion.
+                if node.encrypted_path is None:
+                    raise VaultError("File has no encrypted object")
                 context.buffer = bytearray(
-                    self.vault.read_file_bytes(node.path.relative_to(self._root).as_posix(), self._data_key)
+                    decrypt_bytes(node.encrypted_path, self._data_key)
                 )
             except Exception as exc:
                 raise NTStatusAccessDenied() from exc
@@ -1047,13 +1252,6 @@ class ARXOperations(BaseFileSystemOperations):
                         size, offsets, lengths, nonce_prefix
                     )
                     self._initialize_node_info(node, file_attributes)
-                    # context = OpenContext(
-                    #     node=node,
-                    #     buffer=bytearray(),
-                    #     dirty=False,
-                    #     is_new=True,
-                    #     granted_access=int(granted_access),
-                    # )
                     state = FileWriteState(
                         buffer=bytearray(),
                         dirty=False,
@@ -1073,6 +1271,7 @@ class ARXOperations(BaseFileSystemOperations):
 
             self._nodes[path] = node
             self._folded_paths[key] = path
+            self._refresh_parent_links()
             self._register_handle(context)
             return context
 
@@ -1081,6 +1280,7 @@ class ARXOperations(BaseFileSystemOperations):
         if offset < 0:
             raise NTStatusAccessDenied()
         with self._lock:
+            self._require_attached(file_context)
             target = self._ensure_buffer(file_context)
             data = bytes(buffer)
             if not data:
@@ -1109,11 +1309,12 @@ class ARXOperations(BaseFileSystemOperations):
 
     def set_file_size(self, file_context, new_size, set_allocation_size):
         self._require_write(file_context)
-        if set_allocation_size:
-            return None
-        if new_size < 0 or new_size > self.MAX_EDIT_SIZE:
-            raise NTStatusAccessDenied()
         with self._lock:
+            self._require_attached(file_context)
+            if set_allocation_size:
+                return None
+            if new_size < 0 or new_size > self.MAX_EDIT_SIZE:
+                raise NTStatusAccessDenied()
             target = self._ensure_buffer(file_context)
             if new_size < len(target):
                 del target[new_size:]
@@ -1128,6 +1329,7 @@ class ARXOperations(BaseFileSystemOperations):
     def overwrite(self, file_context, file_attributes, replace_file_attributes, allocation_size):
         self._require_write(file_context)
         with self._lock:
+            self._require_attached(file_context)
             if file_context.node.is_directory:
                 raise NTStatusAccessDenied()
             file_context.buffer = bytearray()
@@ -1139,91 +1341,118 @@ class ARXOperations(BaseFileSystemOperations):
 
     def flush(self, file_context):
         if file_context.closed:
-            return
+            return None
         with self._lock:
-            if file_context.node.is_directory or not file_context.dirty:
+            node = file_context.node
+            if node.is_directory or not file_context.dirty:
                 return None
+
+            # A detached handle may still read its old encrypted object, but
+            # it must never flush through a pathname now owned by a replacement.
+            if not self._is_attached(node):
+                file_context.dirty = False
+                return None
+
             target = file_context.buffer
             if target is None:
                 return None
-            relative_name = file_context.node.path.relative_to(self._root).as_posix()
+            state = file_context.write_state
+            old_id = state.object_id if state else node.object_id
+            relative_name = node.path.relative_to(self._root).as_posix()
             try:
-                state = file_context.write_state
-                old_id = state.object_id if state else file_context.node.object_id
-                # object_id = self.vault.replace_file_bytes(
-                #     relative_name, bytes(target), self._data_key
-                # )
-                # self._retarget_handle_after_replace(
-                #     file_context,
-                #     old_id,
-                #     object_id,
-                # )
                 object_id = self.vault.replace_file_bytes(
-                    file_context.node.path.relative_to(self._root).as_posix(),
-                    bytes(file_context.buffer),
+                    relative_name,
+                    bytes(target),
                     self._data_key,
                 )
-
                 self._retarget_shared_state_after_replace(
                     file_context,
                     old_id,
                     object_id,
-                    len(file_context.buffer),
+                    len(target),
                 )
-
-                self._store_node_info(file_context.node)
-
-                file_context.dirty = False
-                file_context.is_new = False
-                
-                self._refresh_file_node(file_context.node, object_id, len(target))
-                # Update the namespace node as well as this handle's private snapshot.
-                namespace_node = self._nodes.get(file_context.node.path)
-
-                if namespace_node is not None:
-                    self._refresh_file_node(namespace_node, object_id, len(target))
-            
-                self._store_node_info(file_context.node)
-                file_context.dirty = False
-                file_context.is_new = False
+                self._store_node_info(node)
+                if state is not None:
+                    for handle in state.contexts:
+                        handle.dirty = False
+                        handle.is_new = False
+                else:
+                    file_context.dirty = False
+                    file_context.is_new = False
             except Exception as exc:
                 raise NTStatusAccessDenied() from exc
         return None
 
     def cleanup(self, file_context, file_name, flags):
-        # Persist modifications at cleanup as well as explicit FlushFileBuffers.
-        # FspCleanupDelete (0x01) means the handle was marked for deletion.
-        self.flush(file_context)
-        if flags & 0x01 and not file_context.delete_processed:
-            with self._lock:
-                node = file_context.node
-                if node.path == self._root:
-                    raise NTStatusAccessDenied()
-                relative_name = node.path.relative_to(self._root).as_posix()
-                try:
-                    self.vault.delete_path(
-                        relative_name, self._data_key,
-                        allow_implicit_directory=node.is_directory,
-                    )
-                except VaultError as exc:
-                    if "not empty" in str(exc).lower():
-                        raise NTStatusDirectoryNotEmpty() from exc
-                    raise NTStatusAccessDenied() from exc
+        # Cleanup is not Close: Windows may still issue operations on this
+        # context afterwards.  Only close() releases the object reference.
+        with self._lock:
+            node = file_context.node
+            attached = self._is_attached(node)
+            if attached:
+                self.flush(file_context)
 
-                # Remove this path from the live namespace. Existing handles
-                # retain their VaultNode and encrypted object until unmount.
-                prefix = str(node.path).casefold() + "\\"
-                for path in list(self._nodes):
-                    if path == node.path or str(path).casefold().startswith(prefix):
-                        self._nodes.pop(path, None)
-                        self._folded_paths.pop(str(path).casefold(), None)
+            if not (flags & 0x01) or file_context.delete_processed:
+                return None
+
+            # If another handle already replaced or deleted this logical node,
+            # its old pathname may now name a different file.  Never perform a
+            # pathname-based delete through this stale handle.
+            if not attached:
                 file_context.delete_processed = True
+                return None
+            if node.path == self._root:
+                raise NTStatusAccessDenied()
+
+            relative_name = node.path.relative_to(self._root).as_posix()
+            try:
+                displaced_id = self.vault.delete_path(
+                    relative_name,
+                    self._data_key,
+                    allow_implicit_directory=node.is_directory,
+                )
+            except VaultError as exc:
+                if "not empty" in str(exc).lower():
+                    raise NTStatusDirectoryNotEmpty() from exc
+                raise NTStatusAccessDenied() from exc
+
+            # Remove only nodes belonging to this logical directory subtree.
+            # Other handles share these nodes, so detaching them preserves the
+            # old object and path snapshot without touching a replacement.
+            node_key = str(node.path).casefold()
+            prefix = node_key + "\\"
+            removed = [
+                (path, candidate)
+                for path, candidate in list(self._nodes.items())
+                if (
+                    candidate.identity == node.identity
+                    and str(path).casefold() == node_key
+                ) or (
+                    node.is_directory
+                    and str(path).casefold().startswith(prefix)
+                )
+            ]
+            for path, candidate in removed:
+                self._detach_node(candidate)
+                self._nodes.pop(path, None)
+                self._folded_paths.pop(str(path).casefold(), None)
+
+            if displaced_id:
+                state = self._file_write_states.get(node.identity)
+                self._retire_object(displaced_id, state)
+            file_context.delete_processed = True
         return None
 
     def rename(self, file_context, file_name, new_file_name, replace_if_exists):
         self.flush(file_context)
         with self._lock:
-            old_path = file_context.node.path
+            source = file_context.node
+            # A handle to an already replaced/deleted node must not rename the
+            # new occupant of its old pathname.
+            if not self._is_attached(source):
+                raise NTStatusObjectNameNotFound()
+
+            old_path = source.path
             new_path = _canonical_windows_path(new_file_name)
             if old_path == self._root or new_path == self._root:
                 raise NTStatusAccessDenied()
@@ -1240,33 +1469,46 @@ class ARXOperations(BaseFileSystemOperations):
             source_prefix = old_key + "\\"
             moving = [
                 (path, node) for path, node in self._nodes.items()
-                if path == old_path or str(path).casefold().startswith(source_prefix)
+                if (
+                    node.identity == source.identity
+                    and str(path).casefold() == old_key
+                ) or (
+                    source.is_directory
+                    and str(path).casefold().startswith(source_prefix)
+                )
             ]
             if not moving:
                 raise NTStatusObjectNameNotFound()
+            moving_identities = {node.identity for _, node in moving}
             same_identity = old_key == new_key
             if not same_identity and any(
-                path == new_path or str(path).casefold().startswith(new_key + "\\")
+                str(path).casefold() == new_key
+                or str(path).casefold().startswith(new_key + "\\")
                 for path, _ in moving
             ):
                 raise NTStatusAccessDenied()
 
             destination_prefix = new_key + "\\"
-            replaced = [
-                path for path in self._nodes
-                if path == new_path or str(path).casefold().startswith(destination_prefix)
-                if path not in {old for old, _ in moving}
+            replaced_nodes = [
+                (path, node) for path, node in self._nodes.items()
+                if (
+                    str(path).casefold() == new_key
+                    or str(path).casefold().startswith(destination_prefix)
+                )
+                and node.identity not in moving_identities
             ]
-            if replaced and not replace_if_exists:
+            if replaced_nodes and not replace_if_exists:
                 raise NTStatusObjectNameCollision()
 
             old_relative = old_path.relative_to(self._root).as_posix()
             new_relative = new_path.relative_to(self._root).as_posix()
             try:
-                self.vault.rename_path(
-                    old_relative, new_relative, self._data_key,
+                displaced_ids = self.vault.rename_path(
+                    old_relative,
+                    new_relative,
+                    self._data_key,
                     replace_existing=bool(replace_if_exists),
-                    allow_implicit_directory=file_context.node.is_directory,
+                    allow_implicit_directory=source.is_directory,
                 )
             except VaultError as exc:
                 message = str(exc).lower()
@@ -1274,26 +1516,39 @@ class ARXOperations(BaseFileSystemOperations):
                     raise NTStatusObjectNameCollision() from exc
                 if "parent directory does not exist" in message:
                     raise NTStatusObjectNameNotFound() from exc
+                if "not empty" in message:
+                    raise NTStatusDirectoryNotEmpty() from exc
                 raise NTStatusAccessDenied() from exc
 
-            # Drop replaced entries from the namespace; their old open handles
-            # remain valid because their encrypted objects are orphaned, not
-            # immediately deleted.
-            for path in replaced:
+            # Detach only the displaced destination nodes.  Their handles keep
+            # the old node and encrypted generation; source handles share the
+            # moving nodes and therefore follow the rename automatically.
+            for path, node in replaced_nodes:
+                self._detach_node(node)
                 self._nodes.pop(path, None)
                 self._folded_paths.pop(str(path).casefold(), None)
+            for object_id in displaced_ids or []:
+                state = next(
+                    (
+                        candidate for candidate in self._file_write_states.values()
+                        if candidate.object_id == object_id
+                        or object_id in candidate.retired_object_ids
+                    ),
+                    None,
+                )
+                self._retire_object(object_id, state)
 
             for path, _ in moving:
                 self._nodes.pop(path, None)
                 self._folded_paths.pop(str(path).casefold(), None)
 
-            old_text = str(old_path)
             for path, node in moving:
-                suffix = str(path)[len(old_text):]
-                remapped = PureWindowsPath(str(new_path) + suffix)
+                remapped = _remap_windows_path(path, old_path, new_path)
+                # VaultNode instances are shared with all open handles.
                 node.path = remapped
                 self._nodes[remapped] = node
                 self._folded_paths[str(remapped).casefold()] = remapped
+            self._refresh_parent_links()
         return None
 
     def set_basic_info(
@@ -1307,6 +1562,7 @@ class ARXOperations(BaseFileSystemOperations):
         file_info,
     ):
         with self._lock:
+            self._require_attached(file_context)
             node = file_context.node
 
             if file_attributes not in (
@@ -1350,14 +1606,20 @@ class ARXOperations(BaseFileSystemOperations):
         raise NTStatusMediaWriteProtected()
 
     def can_delete(self, file_context, file_name):
-        node = file_context.node
-        if node.path == self._root:
-            raise NTStatusAccessDenied()
-        if node.is_directory:
-            prefix = str(node.path).casefold() + "\\"
-            if any(str(path).casefold().startswith(prefix) for path in self._nodes if path != node.path):
-                raise NTStatusDirectoryNotEmpty()
-        return None
+        with self._lock:
+            self._require_attached(file_context)
+            node = file_context.node
+            if node.path == self._root:
+                raise NTStatusAccessDenied()
+            if node.is_directory:
+                prefix = str(node.path).casefold() + "\\"
+                if any(
+                    str(path).casefold().startswith(prefix)
+                    for path in self._nodes
+                    if path != node.path
+                ):
+                    raise NTStatusDirectoryNotEmpty()
+            return None
 
 
 def mount_vault(vault, data_key: bytes, mountpoint: str, debug: bool = False):

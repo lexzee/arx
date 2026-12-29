@@ -1,0 +1,299 @@
+"""Callback-level tests for logical identity and open-handle lifetimes.
+
+WinFsp is a Windows integration dependency.  The small shim below lets the
+callback logic and the real encrypted vault implementation run on other
+platforms; it is not used as a substitute for a Windows integration test.
+"""
+from __future__ import annotations
+
+import importlib.util
+import sys
+import types
+
+import pytest
+
+
+if importlib.util.find_spec("winfspy") is None:
+    winfspy = types.ModuleType("winfspy")
+
+    class BaseFileSystemOperations:
+        pass
+
+    class WinFspError(Exception):
+        pass
+
+    for name in (
+        "NTStatusAccessDenied",
+        "NTStatusObjectNameNotFound",
+        "NTStatusNotADirectory",
+        "NTStatusDirectoryNotEmpty",
+        "NTStatusMediaWriteProtected",
+        "NTStatusObjectNameCollision",
+    ):
+        setattr(winfspy, name, type(name, (WinFspError,), {}))
+
+    winfspy.BaseFileSystemOperations = BaseFileSystemOperations
+    winfspy.FILE_ATTRIBUTE = types.SimpleNamespace(
+        FILE_ATTRIBUTE_DIRECTORY=0x10,
+        FILE_ATTRIBUTE_ARCHIVE=0x20,
+        FILE_ATTRIBUTE_READONLY=0x1,
+        FILE_ATTRIBUTE_NORMAL=0x80,
+        INVALID_FILE_ATTRIBUTES=-1,
+    )
+    winfspy.CREATE_FILE_CREATE_OPTIONS = types.SimpleNamespace(
+        FILE_DIRECTORY_FILE=0x1
+    )
+    sys.modules["winfspy"] = winfspy
+    sys.modules["winfspy.plumbing"] = types.ModuleType("winfspy.plumbing")
+
+    security = types.ModuleType("winfspy.plumbing.security_descriptor")
+
+    class SecurityDescriptor:
+        handle = 1
+        size = 1
+
+        @classmethod
+        def from_string(cls, _value):
+            return cls()
+
+    security.SecurityDescriptor = SecurityDescriptor
+    sys.modules[security.__name__] = security
+
+    win32_filetime = types.ModuleType("winfspy.plumbing.win32_filetime")
+    win32_filetime.filetime_now = lambda: 1
+    sys.modules[win32_filetime.__name__] = win32_filetime
+
+
+from app.crypto import encrypt_metadata, generate_data_key
+from app.filesystem import ARXOperations, NTStatusObjectNameNotFound
+from app.vault import Vault
+
+
+ACCESS = 0xC0000000  # GENERIC_READ | GENERIC_WRITE
+ARCHIVE = 0x20
+
+
+def make_operations(tmp_path):
+    vault_path = tmp_path / "vault"
+    objects = vault_path / "objects"
+    objects.mkdir(parents=True)
+    vault_id = "0" * 32
+    (vault_path / "vault.id").write_text(vault_id, encoding="utf-8")
+    vault = Vault(vault_path)
+    data_key = generate_data_key()
+    (vault_path / "metadata.enc").write_bytes(
+        encrypt_metadata(
+            {"format": 1, "objects": {}, "directories": []},
+            data_key,
+            vault_id,
+        )
+    )
+    return ARXOperations(vault, data_key), vault, data_key
+
+
+def create_file(ops, name, contents):
+    context = ops.create(
+        "\\" + name,
+        0,
+        ACCESS,
+        ARCHIVE,
+        None,
+        0,
+    )
+    ops.write(context, contents, 0, False, False)
+    ops.flush(context)
+    return context
+
+
+def create_directory(ops, name):
+    return ops.create(
+        "\\" + name,
+        1,
+        ACCESS,
+        0x10,
+        None,
+        0,
+    )
+
+
+def read_all(ops, context):
+    return ops.read(context, 0, 1024 * 1024)
+
+
+def test_file_rename_keeps_handle_identity_and_allows_writes(tmp_path):
+    ops, _vault, _key = make_operations(tmp_path)
+    first = create_file(ops, "old.txt", b"before")
+    second = ops.open("\\old.txt", 0, ACCESS)
+    identity = first.node.identity
+    index = ops.get_file_info(first)["index_number"]
+
+    ops.rename(first, "\\old.txt", "\\new.txt", False)
+
+    assert first.node.path == second.node.path
+    assert str(first.node.path) == "\\new.txt"
+    assert first.node.identity == second.node.identity == identity
+    assert ops.get_file_info(second)["index_number"] == index
+    assert read_all(ops, second) == b"before"
+
+    ops.overwrite(second, 0, False, 0)
+    ops.write(second, b"after", 0, False, False)
+    ops.flush(second)
+    assert read_all(ops, ops.open("\\new.txt", 0, ACCESS)) == b"after"
+    with pytest.raises(NTStatusObjectNameNotFound):
+        ops.open("\\old.txt", 0, ACCESS)
+
+
+def test_directory_rename_rebinds_nested_file_handles(tmp_path):
+    ops, vault, data_key = make_operations(tmp_path)
+    docs = create_directory(ops, "docs")
+    create_directory(ops, "docs/sub")
+    original = create_file(ops, "docs/sub/file.txt", b"before")
+    nested = ops.open("\\docs\\sub\\file.txt", 0, ACCESS)
+    directory_handle = ops.open("\\docs\\sub", 0, ACCESS)
+    identity = original.node.identity
+
+    ops.rename(docs, "\\docs", "\\archive", False)
+
+    assert str(nested.node.path) == "\\archive\\sub\\file.txt"
+    assert str(directory_handle.node.path) == "\\archive\\sub"
+    assert read_all(ops, nested) == b"before"
+
+    ops.overwrite(nested, 0, False, 0)
+    ops.write(nested, b"after", 0, False, False)
+    ops.flush(nested)
+    assert read_all(ops, ops.open("\\archive\\sub\\file.txt", 0, ACCESS)) == b"after"
+
+    # Identities are persisted in file_info, so they survive a remount too.
+    remounted = ARXOperations(vault, data_key)
+    reopened = remounted.open("\\archive\\sub\\file.txt", 0, ACCESS)
+    assert reopened.node.identity == identity
+    assert read_all(remounted, reopened) == b"after"
+
+
+def test_detached_directory_handle_does_not_list_replacement(tmp_path):
+    ops, _vault, _key = make_operations(tmp_path)
+    source = create_directory(ops, "source")
+    create_directory(ops, "target")
+    old_target = ops.open("\\target", 0, ACCESS)
+
+    ops.rename(source, "\\source", "\\target", True)
+    new_target = ops.open("\\target", 0, ACCESS)
+    create_file(ops, "target/new.txt", b"new")
+
+    old_names = {
+        entry["file_name"] for entry in ops.read_directory(old_target, None)
+    }
+    new_names = {
+        entry["file_name"] for entry in ops.read_directory(new_target, None)
+    }
+    assert "new.txt" not in old_names
+    assert "new.txt" in new_names
+
+
+def test_replacement_preserves_old_handles_until_their_final_close(tmp_path):
+    ops, _vault, _key = make_operations(tmp_path)
+    source = create_file(ops, "source.txt", b"source")
+    destination = create_file(ops, "target.txt", b"destination")
+    old_destination = ops.open("\\target.txt", 0, ACCESS)
+    old_object = destination.node.object_id
+    old_identity = destination.node.identity
+    source_identity = source.node.identity
+
+    ops.rename(source, "\\source.txt", "\\target.txt", True)
+
+    assert not destination.node.attached
+    assert not old_destination.node.attached
+    assert destination.node.identity == old_identity
+    assert source.node.identity == source_identity
+    assert str(source.node.path) == "\\target.txt"
+    assert read_all(ops, destination) == b"destination"
+    assert read_all(ops, old_destination) == b"destination"
+    assert read_all(ops, source) == b"source"
+    assert read_all(ops, ops.open("\\target.txt", 0, ACCESS)) == b"source"
+    assert (tmp_path / "vault" / "objects" / old_object).exists()
+
+    # A delete requested on an old handle must not delete the replacement at
+    # the same pathname.
+    ops.cleanup(destination, "\\target.txt", 1)
+    assert read_all(ops, ops.open("\\target.txt", 0, ACCESS)) == b"source"
+
+    ops.close(destination)
+    assert (tmp_path / "vault" / "objects" / old_object).exists()
+    ops.close(old_destination)
+    assert not (tmp_path / "vault" / "objects" / old_object).exists()
+
+
+def test_delete_keeps_old_object_until_final_handle_close(tmp_path):
+    ops, _vault, _key = make_operations(tmp_path)
+    first = create_file(ops, "delete.txt", b"contents")
+    second = ops.open("\\delete.txt", 0, ACCESS)
+    object_id = first.node.object_id
+    object_path = tmp_path / "vault" / "objects" / object_id
+
+    ops.cleanup(first, "\\delete.txt", 1)
+
+    assert not first.node.attached
+    assert read_all(ops, first) == b"contents"
+    assert read_all(ops, second) == b"contents"
+    assert object_path.exists()
+
+    ops.close(first)
+    assert object_path.exists()
+    ops.close(second)
+    assert not object_path.exists()
+    with pytest.raises(NTStatusObjectNameNotFound):
+        ops.open("\\delete.txt", 0, ACCESS)
+
+
+def test_flush_retires_old_generation_without_breaking_other_handles(tmp_path):
+    ops, _vault, _key = make_operations(tmp_path)
+    first = create_file(ops, "flush.txt", b"one")
+    second = ops.open("\\flush.txt", 0, ACCESS)
+    old_object = first.node.object_id
+    object_path = tmp_path / "vault" / "objects" / old_object
+
+    ops.overwrite(first, 0, False, 0)
+    ops.write(first, b"two", 0, False, False)
+    ops.flush(first)
+
+    assert read_all(ops, second) == b"two"
+    assert object_path.exists()
+    ops.close(first)
+    assert object_path.exists()
+    ops.close(second)
+    assert not object_path.exists()
+
+
+def test_peer_close_retries_a_deferred_delete(tmp_path):
+    ops, vault, data_key = make_operations(tmp_path)
+    first = create_file(ops, "shared.txt", b"contents")
+    peer = ARXOperations(vault, data_key)
+    peer_handle = peer.open("\\shared.txt", 0, ACCESS)
+    object_path = tmp_path / "vault" / "objects" / first.node.object_id
+
+    ops.cleanup(first, "\\shared.txt", 1)
+    ops.close(first)
+    assert object_path.exists()
+    assert read_all(peer, peer_handle) == b"contents"
+
+    peer.close(peer_handle)
+    assert not object_path.exists()
+
+
+def test_peer_mount_does_not_collect_an_open_handles_object(tmp_path):
+    ops, vault, data_key = make_operations(tmp_path)
+    source = create_file(ops, "source.txt", b"source")
+    destination = create_file(ops, "target.txt", b"destination")
+    old_object = destination.node.object_id
+    object_path = tmp_path / "vault" / "objects" / old_object
+    ops.rename(source, "\\source.txt", "\\target.txt", True)
+
+    # A second adapter represents another mount of the same vault.  Its mount
+    # fallback must not collect the object retained by the first mount.
+    peer = ARXOperations(vault, data_key)
+    assert object_path.exists()
+    assert read_all(ops, destination) == b"destination"
+    assert read_all(peer, peer.open("\\target.txt", 0, ACCESS)) == b"source"
+
+    ops.close(destination)
+    assert not object_path.exists()
