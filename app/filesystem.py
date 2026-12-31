@@ -316,6 +316,7 @@ class ARXOperations(BaseFileSystemOperations):
         self._open_handles: dict[str, int] = {}
         self._file_write_states: dict[str, FileWriteState] = {}
         self._pending_object_deletions: set[str] = set()
+        self._trace_next_open_id = 0
 
         with self._active_instances_lock:
             self._active_instances.add(self)
@@ -595,10 +596,16 @@ class ARXOperations(BaseFileSystemOperations):
     def _register_handle(self, context: OpenContext) -> None:
         node = context.node
 
-        if node.is_directory or not node.object_id:
-            return
-
         with self._lock:
+            # This diagnostic ID is monotonic for the lifetime of the adapter.
+            # Unlike id(context) or a CFFI pointer, it is not reused after close.
+            if not hasattr(context, "_arx_trace_open_id"):
+                self._trace_next_open_id += 1
+                context._arx_trace_open_id = self._trace_next_open_id
+
+            if node.is_directory or not node.object_id:
+                return
+
             state = context.write_state or self._get_file_write_state(node)
             context.write_state = state
             identity = node.identity or state.object_id
@@ -1670,6 +1677,107 @@ class ARXOperations(BaseFileSystemOperations):
             return None
 
 
+def _trace_run_id(path):
+    """Return the Stage 3C run marker embedded in a vault path, if present."""
+    import re
+
+    match = re.search(
+        r"__stage3c_([0-9a-f]{32})", str(path), flags=re.IGNORECASE
+    )
+    return match.group(1).lower() if match else "-"
+
+
+def _trace_winfsp_interop(operations):
+    """Log the CFFI descriptor used by WinFsp's user-context-2 mode.
+
+    ``OpenContext`` is the Python object passed to the high-level callbacks;
+    WinFsp instead carries the CFFI handle in ``UserContext2``.  Logging both
+    makes a trace unambiguous when handles are opened and closed asynchronously.
+    This is diagnostics only: callback results and exceptions are unchanged.
+    """
+    import sys
+
+    try:
+        from winfspy.plumbing import ffi
+    except (ImportError, AttributeError):
+        # The Linux callback shim intentionally does not provide CFFI bindings.
+        return
+
+    def context_details(context):
+        try:
+            if context == ffi.NULL:
+                return "file_context=0x0"
+            token = int(ffi.cast("size_t", context))
+            cooked = ffi.from_handle(context)
+            open_id = getattr(cooked, "_arx_trace_open_id", "unknown")
+            return (
+                f"file_context=0x{token:016X} open_id={open_id}"
+            )
+        except Exception as exc:
+            return f"file_context={context!r} context_error={type(exc).__name__}"
+
+    def opened_objects():
+        try:
+            return len(getattr(operations, "_opened_objs", {}))
+        except Exception:
+            return "unknown"
+
+    for name in ("ll_create", "ll_open", "ll_cleanup", "ll_close"):
+        callback = getattr(operations, name, None)
+        if callback is None:
+            continue
+
+        def traced(*args, _name=name, _callback=callback):
+            details = (
+                context_details(args[0])
+                if _name in {"ll_cleanup", "ll_close"} and args
+                else "file_context=missing"
+            )
+            if _name == "ll_close":
+                print(
+                    f"ARX:interop {_name} enter {details} "
+                    f"opened_objs={opened_objects()}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            else:
+                print(
+                    f"ARX:interop {_name} enter {details} argc={len(args)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            try:
+                result = _callback(*args)
+            except Exception as exc:
+                print(
+                    f"ARX:interop {_name} raise {type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                raise
+
+            if _name == "ll_close":
+                print(
+                    f"ARX:interop {_name} return {details} "
+                    f"opened_objs={opened_objects()}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            elif result == 0 and len(args) >= 2:
+                # Both low-level open/create callbacks receive p_file_context
+                # immediately before file_info.
+                details = context_details(args[-2][0])
+                print(
+                    f"ARX:interop {_name} return result=0 {details} "
+                    f"opened_objs={opened_objects()}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            return result
+
+        setattr(operations, name, traced)
+
+
 def _trace_winfsp_callbacks(operations):
     """Log callback inputs and failures when a debug mount is requested."""
     import reprlib
@@ -1717,8 +1825,10 @@ def _trace_winfsp_callbacks(operations):
                 )
                 opened_objs = len(getattr(operations, "_opened_objs", {}))
                 state_id = id(state) if state is not None else 0
+                open_id = getattr(context, "_arx_trace_open_id", "unknown")
+                run_id = _trace_run_id(node.path)
                 return (
-                    f" context_id=0x{id(context):x}"
+                    f" open_id={open_id} run_id={run_id}"
                     f" path={node.path} node_object={node.object_id}"
                     f" identity={node.identity}"
                     f" attached={operations._is_attached(node)}"
@@ -1736,6 +1846,8 @@ def _trace_winfsp_callbacks(operations):
                 )
         except Exception as exc:  # Diagnostics must never mask a callback.
             return f" state_error={type(exc).__name__}: {exc}"
+
+    _trace_winfsp_interop(operations)
 
     for name in names:
         callback = getattr(operations, name, None)
@@ -1774,7 +1886,10 @@ def _trace_winfsp_callbacks(operations):
             )
             result_text = ""
             if _name in {"create", "open"} and result is not None:
-                result_text = f" context_id=0x{id(result):x}"
+                result_text = (
+                    f" open_id={getattr(result, '_arx_trace_open_id', 'unknown')}"
+                    f" run_id={_trace_run_id(result.node.path)}"
+                )
             print(
                 f"ARX:{_name} return{state_text}{result_text}",
                 file=sys.stderr,

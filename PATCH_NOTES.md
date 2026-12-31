@@ -73,6 +73,13 @@ delete support from milestone 2.
   This sends WinFsp's debug log and `ARX:` callback entries/failures to the
   mount console. The manual harness also prints the volume's POSIX support
   flag before the first extended rename.
+- Capture the mount and harness output separately, and run only one Stage 3C
+  harness against the mount at a time. `ARX-HARNESS:` records carry the run ID,
+  PowerShell PID, raw handle value, assertion result, and explicit
+  `dispose-begin`/`dispose-end` markers. In debug mounts, `ARX:interop` records
+  correlate WinFsp's CFFI descriptor with the adapter's monotonic `open_id`;
+  `ARX:` callback records also include that ID and the Stage 3C run marker.
+  These IDs are diagnostic only and do not change handle lifetime behavior.
 
 ## Still intentionally unsupported
 

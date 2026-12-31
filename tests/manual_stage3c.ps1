@@ -8,10 +8,57 @@ $ErrorActionPreference = "Stop"
 
 Write-Host ("Stage 3C environment: PowerShell {0}; 64-bit process: {1}" -f
     $PSVersionTable.PSVersion, [Environment]::Is64BitProcess)
-$winFspDll = Join-Path $env:ProgramFiles "WinFsp\bin\winfsp.dll"
-if (Test-Path -LiteralPath $winFspDll -PathType Leaf) {
+$winFspBinDirs = @()
+if ($env:WINFSP_DEBUG_PATH) {
+    $winFspBinDirs += $env:WINFSP_DEBUG_PATH
+}
+if ($env:WINFSP_LIBRARY_PATH) {
+    $winFspBinDirs += Join-Path $env:WINFSP_LIBRARY_PATH "bin"
+}
+$winFspInstallDir = $null
+foreach ($registryPath in @(
+    'HKLM:\SOFTWARE\WinFsp',
+    'HKLM:\SOFTWARE\WOW6432Node\WinFsp'
+)) {
+    try {
+        $winFspInstallDir = (Get-ItemProperty -LiteralPath $registryPath `
+            -Name InstallDir -ErrorAction Stop).InstallDir
+        if ($winFspInstallDir) { break }
+    }
+    catch {
+        # Try the other registry view.
+    }
+}
+if ($winFspInstallDir) {
+    $winFspBinDirs += Join-Path $winFspInstallDir "bin"
+}
+$programFilesX86 = [Environment]::GetEnvironmentVariable("ProgramFiles(x86)")
+foreach ($programFiles in @($env:ProgramFiles, $programFilesX86)) {
+    if ($programFiles) {
+        $winFspBinDirs += Join-Path $programFiles "WinFsp\bin"
+    }
+}
+$winFspDllName = if ([Environment]::Is64BitProcess) {
+    "winfsp-x64.dll"
+} else {
+    "winfsp-x86.dll"
+}
+$winFspDll = $winFspBinDirs | ForEach-Object {
+    Join-Path $_ $winFspDllName
+} | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+    Select-Object -First 1
+if (-not $winFspDll) {
+    $winFspDll = $winFspBinDirs | ForEach-Object {
+        Join-Path $_ "winfsp.dll"
+    } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+        Select-Object -First 1
+}
+if ($winFspDll) {
     $winFspVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($winFspDll)
-    Write-Host ("WinFsp file: {0}; version: {1}" -f $winFspDll, $winFspVersion.FileVersion)
+    Write-Host ("WinFsp file: {0}; file version: {1}; product version: {2}" -f
+        $winFspDll, $winFspVersion.FileVersion, $winFspVersion.ProductVersion)
+} else {
+    Write-Host "WinFsp file: not found; check WINFSP_DEBUG_PATH and WINFSP_LIBRARY_PATH"
 }
 try {
     $checkoutHead = & git -C (Split-Path -Parent $PSScriptRoot) rev-parse HEAD
@@ -273,17 +320,39 @@ if (-not (Test-Path -LiteralPath $VaultObjects -PathType Container)) {
 
 $guid = [System.Guid]::NewGuid()
 $testRoot = Join-Path $mountRoot ("__stage3c_" + $guid.ToString("N"))
+$script:ArxRunId = $guid.ToString("N")
+$script:ArxPid = [System.Diagnostics.Process]::GetCurrentProcess().Id
+
+function Write-ArxTrace {
+    param([string]$Message)
+    Write-Host ("ARX-HARNESS: run={0} pid={1} {2}" -f
+        $script:ArxRunId, $script:ArxPid, $Message)
+}
+
+function Get-ArxHandleToken {
+    param($Handle)
+    if ($null -eq $Handle) {
+        return "null"
+    }
+    return ("0x{0:X16}" -f $Handle.DangerousGetHandle().ToInt64())
+}
+
+Write-ArxTrace "harness-start testRoot=$testRoot"
 
 function Assert-Equal {
     param($Actual, $Expected, [string]$Message)
+    Write-ArxTrace "assert-begin message=$Message"
     if ([string]$Actual -cne [string]$Expected) {
+        Write-ArxTrace "assert-fail message=$Message actual=$Actual expected=$Expected"
         throw "FAIL: $Message. Expected '$Expected', got '$Actual'."
     }
+    Write-ArxTrace "assert-pass message=$Message"
     Write-Host "PASS: $Message"
 }
 
 function Assert-PathMissing {
     param([string]$Path, [string]$Message)
+    Write-ArxTrace "assert-begin message=$Message path=$Path"
     $parent = [System.IO.Path]::GetDirectoryName($Path)
     $name = [System.IO.Path]::GetFileName($Path)
     # File.Exists can hide access errors.  Enumerate the parent so a
@@ -292,11 +361,13 @@ function Assert-PathMissing {
     for ($attempt = 0; $attempt -lt 100; $attempt++) {
         $names = @(Get-ChildItem -LiteralPath $parent -Force -Name)
         if ($names -notcontains $name) {
+            Write-ArxTrace "assert-pass message=$Message path=$Path"
             Write-Host "PASS: $Message"
             return
         }
         Start-Sleep -Milliseconds 50
     }
+    Write-ArxTrace "assert-fail message=$Message path=$Path"
     throw "FAIL: $Message. Path still exists: $Path"
 }
 
@@ -310,6 +381,7 @@ function Get-ObjectSet {
 
 function Get-NewObjectName {
     param($Before, [string]$Message, [string]$Text)
+    Write-ArxTrace "assert-begin message=$Message text=$Text"
     # Handle creation and WinFsp Cleanup/Close can overlap.  The initial empty
     # object and the first written generation may both exist during that window.
     # These tests use small, single-chunk UTF-8 strings;
@@ -337,6 +409,7 @@ function Get-NewObjectName {
         if ($newNames.Count -eq 1 -and
             $after[$newNames[0]] -eq $expectedSize -and
             $stableSnapshots -ge 2) {
+            Write-ArxTrace "assert-pass message=$Message object=$($newNames[0])"
             return $newNames[0]
         }
         Start-Sleep -Milliseconds 50
@@ -346,35 +419,45 @@ function Get-NewObjectName {
         $after.Keys | Where-Object { -not $Before.ContainsKey($_) }
     )
     $details = @($newNames | ForEach-Object { "$_=$($after[$_])" }) -join ', '
+    Write-ArxTrace "assert-fail message=$Message details=$details"
     throw "FAIL: $Message. Expected one written object of size $expectedSize after close, found: $details"
 }
 
 function Assert-ObjectPresent {
     param([string]$ObjectName, [string]$Message)
+    Write-ArxTrace "assert-begin message=$Message object=$ObjectName"
     $after = Get-ObjectSet
     if (-not $after.ContainsKey($ObjectName)) {
+        Write-ArxTrace "assert-fail message=$Message object=$ObjectName"
         throw "FAIL: $Message. Object is missing: $ObjectName"
     }
+    Write-ArxTrace "assert-pass message=$Message object=$ObjectName"
     Write-Host "PASS: $Message"
 }
 
 function Assert-ObjectRemoved {
     param([string]$ObjectName, [string]$Message)
+    Write-ArxTrace "assert-begin message=$Message object=$ObjectName"
     # WinFsp can complete the final Close after Dispose returns.
     for ($attempt = 0; $attempt -lt 100; $attempt++) {
         $after = Get-ObjectSet
         if (-not $after.ContainsKey($ObjectName)) {
+            Write-ArxTrace "assert-pass message=$Message object=$ObjectName"
             Write-Host "PASS: $Message"
             return
         }
         Start-Sleep -Milliseconds 50
     }
+    Write-ArxTrace "assert-fail message=$Message object=$ObjectName"
     throw "FAIL: $Message. Object still exists: $ObjectName"
 }
 
 function Open-ArxHandle {
     param([string]$Path, [switch]$Directory)
-    return [ArxWin32]::Open($Path, [bool]($Directory.IsPresent))
+    $handle = [ArxWin32]::Open($Path, [bool]($Directory.IsPresent))
+    Write-ArxTrace ("open-handle path={0} directory={1} handle={2}" -f
+        $Path, [bool]($Directory.IsPresent), (Get-ArxHandleToken $handle))
+    return $handle
 }
 
 function Read-ArxHandle {
@@ -388,9 +471,24 @@ function Write-ArxHandle {
 }
 
 function Close-ArxHandle {
-    param($Handle)
-    if ($null -ne $Handle) {
-        $Handle.Dispose()
+    param(
+        $handle,
+        [string]$Reason = "unspecified"
+    )
+    if ($null -ne $handle) {
+        $token = Get-ArxHandleToken $handle
+        Write-ArxTrace ("dispose-begin reason={0} handle={1} isClosed={2}" -f
+            $Reason, $token, $handle.IsClosed)
+        try {
+            $handle.Dispose()
+        }
+        catch {
+            Write-ArxTrace ("dispose-error reason={0} handle={1}: {2}" -f
+                $Reason, $token, $_.Exception.Message)
+            throw
+        }
+        Write-ArxTrace ("dispose-end reason={0} handle={1} isClosed={2}" -f
+            $Reason, $token, $handle.IsClosed)
     }
 }
 
@@ -400,12 +498,13 @@ function Write-ArxFile {
     # starts inspecting object generations; do not rely on a hidden
     # File.WriteAllText creation handle.
     $handle = [ArxWin32]::Create($Path)
+    Write-ArxTrace ("create-handle path={0} handle={1}" -f
+        $Path, (Get-ArxHandleToken $handle))
     try {
         [ArxWin32]::WriteAll($handle, $Text)
     }
     finally {
-        $handle.Dispose()
-        Write-Host "ARX-HARNESS: disposed $Path; IsClosed=$($handle.IsClosed)"
+        Close-ArxHandle $handle -Reason "create:$Path"
     }
 }
 
@@ -448,10 +547,11 @@ try {
         -Message "Renamed path contains the new contents"
 }
 finally {
-    Close-ArxHandle $first
-    Close-ArxHandle $second
+    Close-ArxHandle $first -Reason "section1-first"
+    Close-ArxHandle $second -Reason "section1-second"
 }
 
+Write-ArxTrace "section1-end"
 Write-Host "`n[2/4] Rename a directory with a nested file handle open"
 $docsPath = Join-Path $testRoot "docs"
 $subPath = Join-Path $docsPath "sub"
@@ -477,10 +577,11 @@ try {
         -Message "Nested handle writes to the renamed directory location"
 }
 finally {
-    Close-ArxHandle $child
-    Close-ArxHandle $directory
+    Close-ArxHandle $child -Reason "section2-child"
+    Close-ArxHandle $directory -Reason "section2-directory"
 }
 
+Write-ArxTrace "section2-end"
 Write-Host "`n[3/4] Replace a file while destination handles are open"
 $sourcePath = Join-Path $testRoot "source.txt"
 $targetPath = Join-Path $testRoot "target.txt"
@@ -518,22 +619,23 @@ try {
     Assert-ObjectPresent $targetObject `
         "Replacement retains the displaced encrypted object"
 
-    Close-ArxHandle $oldTarget1
+    Close-ArxHandle $oldTarget1 -Reason "section3-old-target-1"
     $oldTarget1 = $null
     Assert-ObjectPresent $targetObject `
         "Object remains while one old destination handle is open"
 
-    Close-ArxHandle $oldTarget2
+    Close-ArxHandle $oldTarget2 -Reason "section3-old-target-2"
     $oldTarget2 = $null
     Assert-ObjectRemoved $targetObject `
         "Object is reclaimed after the final old destination handle closes"
 }
 finally {
-    Close-ArxHandle $sourceHandle
-    Close-ArxHandle $oldTarget1
-    Close-ArxHandle $oldTarget2
+    Close-ArxHandle $sourceHandle -Reason "section3-source"
+    Close-ArxHandle $oldTarget1 -Reason "section3-old-target-1-finally"
+    Close-ArxHandle $oldTarget2 -Reason "section3-old-target-2-finally"
 }
 
+Write-ArxTrace "section3-end"
 Write-Host "`n[4/4] Delete a file with two open handles"
 $deletePath = Join-Path $testRoot "delete.txt"
 $beforeDeleteFile = Get-ObjectSet
@@ -559,7 +661,7 @@ try {
     Assert-ObjectPresent $deleteObject `
         "Deleted encrypted object remains while handles are open"
 
-    Close-ArxHandle $deleteHandle1
+    Close-ArxHandle $deleteHandle1 -Reason "section4-delete-handle-1"
     $deleteHandle1 = $null
     Assert-PathMissing $deletePath `
         "Deleted pathname is removed after the delete handle closes"
@@ -569,15 +671,16 @@ try {
     Assert-ObjectPresent $deleteObject `
         "Object remains after the delete handle closes"
 
-    Close-ArxHandle $deleteHandle2
+    Close-ArxHandle $deleteHandle2 -Reason "section4-delete-handle-2"
     $deleteHandle2 = $null
     Assert-ObjectRemoved $deleteObject `
         "Object is reclaimed after the final handle closes"
 }
 finally {
-    Close-ArxHandle $deleteHandle1
-    Close-ArxHandle $deleteHandle2
+    Close-ArxHandle $deleteHandle1 -Reason "section4-delete-handle-1-finally"
+    Close-ArxHandle $deleteHandle2 -Reason "section4-delete-handle-2-finally"
 }
 
+Write-ArxTrace "section4-end"
 Write-Host "`nAll Stage 3C manual checks passed."
 Write-Host "Test files remain under: $testRoot"

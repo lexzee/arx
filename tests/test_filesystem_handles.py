@@ -311,6 +311,52 @@ def test_debug_trace_reports_close_lifecycle(tmp_path, capsys):
     assert "open_state=0" in close_lines[1]
 
 
+def test_debug_interop_trace_preserves_open_identity(tmp_path, monkeypatch, capsys):
+    from cffi import FFI
+
+    from app.filesystem import _trace_run_id, _trace_winfsp_callbacks
+
+    run_id = "0123456789abcdef0123456789abcdef"
+    assert _trace_run_id(f"\\__STAGE3C_{run_id.upper()}\\TARGET.TXT") == run_id
+
+    ops, _vault, _key = make_operations(tmp_path)
+    ffi = FFI()
+    monkeypatch.setattr(
+        sys.modules["winfspy.plumbing"], "ffi", ffi, raising=False
+    )
+    ops._opened_objs = {}
+
+    def ll_open(file_name, create_options, granted_access, p_context, _file_info):
+        context = ops.open(file_name, create_options, granted_access)
+        handle = ffi.new_handle(context)
+        p_context[0] = handle
+        ops._opened_objs[handle] = context
+        return 0
+
+    def ll_close(file_context):
+        ops.close(ffi.from_handle(file_context))
+        del ops._opened_objs[file_context]
+
+    ops.ll_open = ll_open
+    ops.ll_close = ll_close
+    _trace_winfsp_callbacks(ops)
+
+    context = create_file(ops, "trace.txt", b"contents")
+    ops.close(context)
+    p_context = [None]
+    assert ops.ll_open("\\trace.txt", 0, ACCESS, p_context, object()) == 0
+    open_id = ffi.from_handle(p_context[0])._arx_trace_open_id
+    assert open_id != "unknown"
+    assert ops.ll_close(p_context[0]) is None
+    assert not ops._opened_objs
+
+    trace = capsys.readouterr().err
+    assert f"ll_open return result=0 file_context=" in trace
+    assert f"open_id={open_id}" in trace
+    assert "ll_close return" in trace
+    assert "opened_objs=0" in trace
+
+
 def test_peer_close_retries_a_deferred_delete(tmp_path):
     ops, vault, data_key = make_operations(tmp_path)
     first = create_file(ops, "shared.txt", b"contents")
