@@ -26,6 +26,7 @@ public static class ArxWin32
     private const uint GenericWrite = 0x40000000;
     private const uint ShareAll = 0x00000007;
     private const uint OpenExisting = 3;
+    private const uint CreateAlways = 2;
     private const uint FileFlagBackupSemantics = 0x02000000;
     private const uint FileAttributeNormal = 0x00000080;
     private const uint FileBegin = 0;
@@ -125,6 +126,16 @@ public static class ArxWin32
             IntPtr.Zero);
         if (handle == new IntPtr(-1))
             throw Error("CreateFile", path);
+        return new SafeFileHandle(handle, true);
+    }
+
+    public static SafeFileHandle Create(string path)
+    {
+        IntPtr handle = CreateFile(
+            path, GenericRead | GenericWrite | DeleteAccess, ShareAll,
+            IntPtr.Zero, CreateAlways, FileAttributeNormal, IntPtr.Zero);
+        if (handle == new IntPtr(-1))
+            throw Error("CreateFile(CreateAlways)", path);
         return new SafeFileHandle(handle, true);
     }
 
@@ -234,7 +245,6 @@ public static class ArxWin32
 }
 '@
 
-$script:Utf8NoBom = New-Object System.Text.UTF8Encoding -ArgumentList $false
 $mountRoot = $Mount
 if (-not $mountRoot.EndsWith('\')) {
     $mountRoot += '\'
@@ -283,9 +293,9 @@ function Get-ObjectSet {
 
 function Get-NewObjectName {
     param($Before, [string]$Message, [string]$Text)
-    # File.WriteAllText can return before WinFsp finishes Cleanup/Close.  The
-    # initial empty object and the first written generation may both exist
-    # during that window.  These tests use small, single-chunk UTF-8 strings;
+    # Handle creation and WinFsp Cleanup/Close can overlap.  The initial empty
+    # object and the first written generation may both exist during that window.
+    # These tests use small, single-chunk UTF-8 strings;
     # encrypt_bytes emits 20 bytes for empty input and plaintext length + 40
     # bytes for a nonempty object.  Wait for the written generation, not merely
     # the first snapshot containing one new name.
@@ -296,9 +306,7 @@ function Get-NewObjectName {
     for ($attempt = 0; $attempt -lt 100; $attempt++) {
         $after = Get-ObjectSet
         $newNames = @(
-            $after.Keys | Where-Object {
-                -not $Before.ContainsKey($_) -and $after[$_] -eq $expectedSize
-            }
+            $after.Keys | Where-Object { -not $Before.ContainsKey($_) }
         )
         $snapshot = @(
             $after.Keys | Sort-Object | ForEach-Object { "$_=$($after[$_])" }
@@ -309,18 +317,19 @@ function Get-NewObjectName {
             $stableSnapshots = 0
             $previous = $snapshot
         }
-        if ($newNames.Count -eq 1 -and $stableSnapshots -ge 2) {
+        if ($newNames.Count -eq 1 -and
+            $after[$newNames[0]] -eq $expectedSize -and
+            $stableSnapshots -ge 2) {
             return $newNames[0]
         }
         Start-Sleep -Milliseconds 50
     }
     $after = Get-ObjectSet
     $newNames = @(
-        $after.Keys | Where-Object {
-            -not $Before.ContainsKey($_) -and $after[$_] -eq $expectedSize
-        }
+        $after.Keys | Where-Object { -not $Before.ContainsKey($_) }
     )
-    throw "FAIL: $Message. Expected one written object of size $expectedSize after close, found: $($newNames -join ', ')"
+    $details = @($newNames | ForEach-Object { "$_=$($after[$_])" }) -join ', '
+    throw "FAIL: $Message. Expected one written object of size $expectedSize after close, found: $details"
 }
 
 function Assert-ObjectPresent {
@@ -370,7 +379,16 @@ function Close-ArxHandle {
 
 function Write-ArxFile {
     param([string]$Path, [string]$Text)
-    [System.IO.File]::WriteAllText($Path, $Text, $script:Utf8NoBom)
+    # Use an explicit SafeFileHandle so Dispose is issued before the caller
+    # starts inspecting object generations; do not rely on a hidden
+    # File.WriteAllText creation handle.
+    $handle = [ArxWin32]::Create($Path)
+    try {
+        [ArxWin32]::WriteAll($handle, $Text)
+    }
+    finally {
+        $handle.Dispose()
+    }
 }
 
 function Read-ArxFile {
