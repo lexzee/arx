@@ -6,6 +6,23 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+Write-Host ("Stage 3C environment: PowerShell {0}; 64-bit process: {1}" -f
+    $PSVersionTable.PSVersion, [Environment]::Is64BitProcess)
+$winFspDll = Join-Path $env:ProgramFiles "WinFsp\bin\winfsp.dll"
+if (Test-Path -LiteralPath $winFspDll -PathType Leaf) {
+    $winFspVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($winFspDll)
+    Write-Host ("WinFsp file: {0}; version: {1}" -f $winFspDll, $winFspVersion.FileVersion)
+}
+try {
+    $checkoutHead = & git -C (Split-Path -Parent $PSScriptRoot) rev-parse HEAD
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "Harness checkout HEAD: $checkoutHead"
+    }
+}
+catch {
+    Write-Host "Harness checkout HEAD unavailable: $($_.Exception.Message)"
+}
+
 # WinFsp 2022+ and Windows 10 1607+ are required for POSIX unlink/rename.
 # The helper opens handles with FILE_SHARE_DELETE and uses the extended
 # handle-based APIs; MoveFile/File.Delete use legacy semantics instead.
@@ -388,6 +405,7 @@ function Write-ArxFile {
     }
     finally {
         $handle.Dispose()
+        Write-Host "ARX-HARNESS: disposed $Path; IsClosed=$($handle.IsClosed)"
     }
 }
 

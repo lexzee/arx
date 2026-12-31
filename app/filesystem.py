@@ -1681,6 +1681,7 @@ def _trace_winfsp_callbacks(operations):
         "get_security_by_name",
         "rename",
         "flush",
+        "can_delete",
         "set_delete",
         "cleanup",
         "close",
@@ -1690,19 +1691,57 @@ def _trace_winfsp_callbacks(operations):
     formatter.maxstring = 160
     formatter.maxlist = 8
     formatter.maxdict = 8
+    detailed_names = {"rename", "flush", "cleanup", "close"}
+
+    def callback_state(args):
+        if not args:
+            return ""
+        context = args[0]
+        node = getattr(context, "node", None)
+        if node is None:
+            return ""
+        try:
+            with operations._lock:
+                state = getattr(context, "write_state", None)
+                retired = sorted(state.retired_object_ids) if state is not None else []
+                pending = sorted(operations._pending_object_deletions)
+                return (
+                    f" path={node.path} node_object={node.object_id}"
+                    f" identity={node.identity}"
+                    f" attached={operations._is_attached(node)}"
+                    f" registered={context.registered_object_id}"
+                    f" closed={context.closed}"
+                    f" state_object={state.object_id if state is not None else None}"
+                    f" contexts={len(state.contexts) if state is not None else 0}"
+                    f" retired={retired}"
+                    f" open_node={operations._open_handles.get(node.object_id, 0)}"
+                    f" open_state={operations._open_handles.get(state.object_id, 0) if state is not None else 0}"
+                    f" open_registered={operations._open_handles.get(context.registered_object_id, 0)}"
+                    f" pending={pending}"
+                )
+        except Exception as exc:  # Diagnostics must never mask a callback.
+            return f" state_error={type(exc).__name__}: {exc}"
 
     for name in names:
-        callback = getattr(operations, name)
+        callback = getattr(operations, name, None)
+        if callback is None:
+            continue
 
         def traced(*args, _name=name, _callback=callback):
+            state_text = (
+                callback_state(args) if _name in detailed_names else ""
+            )
             print(
-                f"ARX:{_name} enter args={formatter.repr(args)}",
+                f"ARX:{_name} enter args={formatter.repr(args)}{state_text}",
                 file=sys.stderr,
                 flush=True,
             )
             try:
                 result = _callback(*args)
             except Exception as exc:
+                state_text = (
+                    callback_state(args) if _name in detailed_names else ""
+                )
                 status = getattr(exc, "value", None)
                 status_text = (
                     f" NTSTATUS=0x{status & 0xFFFFFFFF:08X}"
@@ -1710,13 +1749,16 @@ def _trace_winfsp_callbacks(operations):
                     else ""
                 )
                 print(
-                    f"ARX:{_name} raise {type(exc).__name__}{status_text}: {exc}",
+                    f"ARX:{_name} raise {type(exc).__name__}{status_text}: {exc}{state_text}",
                     file=sys.stderr,
                     flush=True,
                 )
                 raise
+            state_text = (
+                callback_state(args) if _name in detailed_names else ""
+            )
             print(
-                f"ARX:{_name} return",
+                f"ARX:{_name} return{state_text}",
                 file=sys.stderr,
                 flush=True,
             )
@@ -1731,9 +1773,18 @@ def mount_vault(vault, data_key: bytes, mountpoint: str, debug: bool = False):
     from winfspy.plumbing.win32_filetime import filetime_now
 
     if debug:
+        import sys
+
         from winfspy import enable_debug_log
 
         enable_debug_log()
+        source = Path(__file__).resolve()
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        print(
+            f"ARX:mount source={source} sha256={digest}",
+            file=sys.stderr,
+            flush=True,
+        )
 
     operations = ARXOperations(vault, data_key)
     if debug:

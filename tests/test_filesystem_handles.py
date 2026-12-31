@@ -264,6 +264,53 @@ def test_flush_retires_old_generation_without_breaking_other_handles(tmp_path):
     assert not object_path.exists()
 
 
+def test_single_creation_handle_releases_replaced_generation_on_close(tmp_path):
+    ops, vault, _key = make_operations(tmp_path)
+    context = ops.create(
+        "\\source.txt", 0, ACCESS, ARCHIVE, None, 0
+    )
+    initial_object = context.node.object_id
+    ops.write(context, b"source", 0, False, False)
+    ops.flush(context)
+    written_object = context.node.object_id
+
+    ops.cleanup(context, "\\source.txt", 0)
+    ops.close(context)
+
+    remaining = {path.name for path in vault.objects_path.iterdir()}
+    assert initial_object not in remaining
+    assert written_object in remaining
+    assert not context.write_state.contexts
+    assert not ops._open_handles
+
+
+def test_debug_trace_reports_close_lifecycle(tmp_path, capsys):
+    from app.filesystem import _trace_winfsp_callbacks
+
+    ops, _vault, _key = make_operations(tmp_path)
+    _trace_winfsp_callbacks(ops)
+    context = ops.create(
+        "\\trace.txt", 0, ACCESS, ARCHIVE, None, 0
+    )
+    ops.write(context, b"contents", 0, False, False)
+    ops.flush(context)
+    ops.cleanup(context, "\\trace.txt", 1)
+    ops.close(context)
+
+    close_lines = [
+        line
+        for line in capsys.readouterr().err.splitlines()
+        if line.startswith("ARX:close ")
+    ]
+    assert len(close_lines) == 2
+    assert "closed=False" in close_lines[0]
+    assert "contexts=1" in close_lines[0]
+    assert "closed=True" in close_lines[1]
+    assert "registered=None" in close_lines[1]
+    assert "contexts=0" in close_lines[1]
+    assert "open_state=0" in close_lines[1]
+
+
 def test_peer_close_retries_a_deferred_delete(tmp_path):
     ops, vault, data_key = make_operations(tmp_path)
     first = create_file(ops, "shared.txt", b"contents")
