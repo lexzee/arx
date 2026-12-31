@@ -306,7 +306,7 @@ def test_debug_trace_reports_close_lifecycle(tmp_path, capsys):
     assert "closed=False" in close_lines[0]
     assert "contexts=1" in close_lines[0]
     assert "closed=True" in close_lines[1]
-    assert "registered=None" in close_lines[1]
+    assert "registered_id=None" in close_lines[1]
     assert "contexts=0" in close_lines[1]
     assert "open_state=0" in close_lines[1]
 

@@ -1680,6 +1680,8 @@ def _trace_winfsp_callbacks(operations):
         "open",
         "get_security_by_name",
         "rename",
+        "write",
+        "read",
         "flush",
         "can_delete",
         "set_delete",
@@ -1691,7 +1693,7 @@ def _trace_winfsp_callbacks(operations):
     formatter.maxstring = 160
     formatter.maxlist = 8
     formatter.maxdict = 8
-    detailed_names = {"rename", "flush", "cleanup", "close"}
+    detailed_names = {"rename", "write", "read", "flush", "cleanup", "close"}
 
     def callback_state(args):
         if not args:
@@ -1705,18 +1707,31 @@ def _trace_winfsp_callbacks(operations):
                 state = getattr(context, "write_state", None)
                 retired = sorted(state.retired_object_ids) if state is not None else []
                 pending = sorted(operations._pending_object_deletions)
+                open_state = (
+                    operations._open_handles.get(state.object_id, 0)
+                    if state is not None
+                    else 0
+                )
+                open_registered = operations._open_handles.get(
+                    context.registered_object_id, 0
+                )
+                opened_objs = len(getattr(operations, "_opened_objs", {}))
+                state_id = id(state) if state is not None else 0
                 return (
+                    f" context_id=0x{id(context):x}"
                     f" path={node.path} node_object={node.object_id}"
                     f" identity={node.identity}"
                     f" attached={operations._is_attached(node)}"
-                    f" registered={context.registered_object_id}"
+                    f" registered_id={context.registered_object_id}"
                     f" closed={context.closed}"
+                    f" state_id=0x{state_id:x}"
                     f" state_object={state.object_id if state is not None else None}"
                     f" contexts={len(state.contexts) if state is not None else 0}"
                     f" retired={retired}"
                     f" open_node={operations._open_handles.get(node.object_id, 0)}"
-                    f" open_state={operations._open_handles.get(state.object_id, 0) if state is not None else 0}"
-                    f" open_registered={operations._open_handles.get(context.registered_object_id, 0)}"
+                    f" open_state={open_state}"
+                    f" open_registered={open_registered}"
+                    f" opened_objs={opened_objs}"
                     f" pending={pending}"
                 )
         except Exception as exc:  # Diagnostics must never mask a callback.
@@ -1757,8 +1772,11 @@ def _trace_winfsp_callbacks(operations):
             state_text = (
                 callback_state(args) if _name in detailed_names else ""
             )
+            result_text = ""
+            if _name in {"create", "open"} and result is not None:
+                result_text = f" context_id=0x{id(result):x}"
             print(
-                f"ARX:{_name} return{state_text}",
+                f"ARX:{_name} return{state_text}{result_text}",
                 file=sys.stderr,
                 flush=True,
             )
