@@ -58,6 +58,23 @@ transaction locking while keeping mount-only state explicitly process-local.
 - Tests cover password rules, invalid input, background-thread execution,
   successful registration, password clearing, and worker error recovery.
 
+## GUI Stage 4 — Authentication and Unlocking
+
+- Add an Unlock Vault screen with registered-vault selection and a masked
+  password field. Dashboard cards also provide direct Unlock and Lock actions.
+- `AuthenticateVaultWorker` runs `Vault.authenticate()` in a `QThread`; the
+  engine remains responsible for password verification, failed-attempt counts,
+  remaining-attempt messages, and lockout/destruction behavior. Errors are shown
+  without reflecting the password or unexpected internals.
+- Successful authentication creates an `UnlockedVault` session containing a
+  mutable data key. The main window tracks independent sessions by vault path;
+  passwords and keys are never written to the registry or application settings.
+- Locking zeroizes the mutable key and releases the vault reference. Dashboard
+  lock actions and deliberate window-close handling clear sessions; mounting is
+  intentionally deferred to GUI Stage 5.
+- Tests cover background authentication, engine error messages, password
+  clearing, dashboard lock actions, and best-effort key zeroization.
+
 ## Rename, replacement, and handle identity
 
 - A logical vault entry has an identity separate from its encrypted object ID.

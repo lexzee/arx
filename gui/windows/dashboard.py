@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 from gui.resources import resource_path
+from gui.services.vault_registry import vault_path_key
 from gui.widgets.status_indicator import StatusIndicator
 from gui.widgets.vault_card import VaultCard
 
@@ -23,6 +24,8 @@ class DashboardPage(QWidget):
 
     create_requested = Signal()
     unlock_requested = Signal()
+    unlock_path_requested = Signal(str)
+    lock_requested = Signal(str)
     add_requested = Signal()
     refresh_requested = Signal()
     remove_requested = Signal(str)
@@ -31,6 +34,7 @@ class DashboardPage(QWidget):
         super().__init__(parent)
         self.setObjectName("dashboardPage")
         self.entries = []
+        self.unlocked_paths = set()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(34, 30, 34, 30)
         layout.setSpacing(20)
@@ -122,7 +126,7 @@ class DashboardPage(QWidget):
 
         empty_description = QLabel(
             "Add an existing vault folder, or choose Create vault to make a new "
-            "one. Unlocking remains in a later GUI stage."
+            "one. Select Unlock to authenticate a registered vault."
         )
         empty_description.setObjectName("emptyDescription")
         empty_description.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -180,15 +184,24 @@ class DashboardPage(QWidget):
         layout.addStretch()
         return card, value
 
-    def set_entries(self, entries, error: str | None = None) -> None:
+    def set_entries(
+        self, entries, error: str | None = None, unlocked_paths=()
+    ) -> None:
         """Refresh cards and summary values from current registry entries."""
         self.entries = list(entries)
+        self.unlocked_paths = {
+            vault_path_key(path) for path in unlocked_paths
+        }
         self.vault_count_value.setText(str(len(self.entries)))
         self.vault_list.clear()
         for entry in self.entries:
             item = QListWidgetItem()
-            card = VaultCard(entry)
+            card = VaultCard(
+                entry, unlocked=vault_path_key(entry.path) in self.unlocked_paths
+            )
             card.remove_requested.connect(self.remove_requested.emit)
+            card.unlock_requested.connect(self.unlock_path_requested.emit)
+            card.lock_requested.connect(self.lock_requested.emit)
             item.setSizeHint(card.sizeHint())
             self.vault_list.addItem(item)
             self.vault_list.setItemWidget(item, card)

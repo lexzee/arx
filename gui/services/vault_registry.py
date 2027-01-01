@@ -113,6 +113,11 @@ def _path_key(path: Path) -> str:
     return os.path.normcase(str(path))
 
 
+def vault_path_key(path) -> str:
+    """Return the registry's normalized key for a vault path."""
+    return _path_key(_normalize_path(path))
+
+
 def default_registry_path() -> Path:
     return Path(user_config_path("LEXZEE VAULT", "Lexzee")) / "vaults.json"
 

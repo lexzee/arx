@@ -19,9 +19,14 @@ from PySide6.QtWidgets import (
 )
 
 from gui.resources import resource_path
-from gui.services.vault_registry import VaultRegistry, VaultRegistryError
+from gui.services.vault_registry import (
+    VaultRegistry,
+    VaultRegistryError,
+    vault_path_key,
+)
 from gui.windows.create_vault import CreateVaultPage
 from gui.windows.dashboard import DashboardPage
+from gui.windows.unlock_vault import UnlockVaultPage
 
 
 class PlaceholderPage(QWidget):
@@ -85,6 +90,7 @@ class MainWindow(QMainWindow):
             self.registry.load()
         except VaultRegistryError as exc:
             self.registry_error = str(exc)
+        self.unlocked_sessions = {}
 
         central = QWidget()
         central.setObjectName("centralWidget")
@@ -187,7 +193,9 @@ class MainWindow(QMainWindow):
         self.dashboard = DashboardPage()
         self._add_page("dashboard", self.dashboard)
         self.dashboard.create_requested.connect(lambda: self.navigate_to("create"))
-        self.dashboard.unlock_requested.connect(lambda: self.navigate_to("unlock"))
+        self.dashboard.unlock_requested.connect(lambda: self._open_unlock_page())
+        self.dashboard.unlock_path_requested.connect(self._open_unlock_page)
+        self.dashboard.lock_requested.connect(self._lock_vault)
         self.dashboard.add_requested.connect(self._add_vault)
         self.dashboard.refresh_requested.connect(self._reload_registry)
         self.dashboard.remove_requested.connect(self._remove_vault)
@@ -199,18 +207,24 @@ class MainWindow(QMainWindow):
         self.create_vault_page.created.connect(self._on_vault_created)
         self._add_page("create", self.create_vault_page)
 
+        self.unlock_vault_page = UnlockVaultPage(
+            registry=self.registry,
+            on_back=lambda: self.navigate_to("dashboard"),
+            sessions=self.unlocked_sessions,
+        )
+        self.unlock_vault_page.unlocked.connect(self._on_vault_unlocked)
+        self.unlock_vault_page.lock_requested.connect(self._lock_vault)
+        self.unlock_vault_page.authentication_failed.connect(
+            self.refresh_dashboard
+        )
+        self._add_page("unlock", self.unlock_vault_page)
+
         destinations = (
-            (
-                "unlock",
-                "Unlock Vault",
-                "Password authentication will be connected in GUI Stage 4. No "
-                "password is requested or stored by this foundation screen.",
-            ),
             (
                 "manager",
                 "Vault Manager",
-                "Mounting, locking, and vault management will be connected in "
-                "later GUI stages.",
+                "Mounting and additional vault management will be connected "
+                "in a later GUI stage.",
             ),
             (
                 "settings",
@@ -224,6 +238,12 @@ class MainWindow(QMainWindow):
                 title, description, lambda: self.navigate_to("dashboard")
             )
             self._add_page(key, page)
+
+    def _open_unlock_page(self, path: str = "") -> None:
+        self.navigate_to("unlock")
+        if path:
+            self.unlock_vault_page.select_vault(path)
+            self.unlock_vault_page.display_selected_vault()
 
     def _add_vault(self) -> None:
         selected = QFileDialog.getExistingDirectory(
@@ -240,6 +260,13 @@ class MainWindow(QMainWindow):
         self.refresh_dashboard()
 
     def _remove_vault(self, path: str) -> None:
+        if vault_path_key(path) in self.unlocked_sessions:
+            QMessageBox.warning(
+                self,
+                "Lock vault before removing",
+                "Lock this vault before removing it from the registry.",
+            )
+            return
         answer = QMessageBox.question(
             self,
             "Remove registered vault",
@@ -272,10 +299,37 @@ class MainWindow(QMainWindow):
         except VaultRegistryError as exc:
             entries = []
             error = str(exc)
-        self.dashboard.set_entries(entries, error)
+        self.dashboard.set_entries(
+            entries, error, unlocked_paths=self.unlocked_sessions.keys()
+        )
 
     def _on_vault_created(self, _path: str) -> None:
         self.registry_error = None
+        self.refresh_dashboard()
+
+    def _on_vault_unlocked(self, session) -> None:
+        key = vault_path_key(session.vault.path)
+        existing = self.unlocked_sessions.get(key)
+        if existing is not None and existing is not session:
+            existing.clear()
+        self.unlocked_sessions[key] = session
+        self.refresh_dashboard()
+
+    def _lock_vault(self, path: str) -> None:
+        key = vault_path_key(path)
+        session = self.unlocked_sessions.pop(key, None)
+        if session is not None:
+            session.clear()
+        self.unlock_vault_page.clear_session_for_path(path)
+        self.unlock_vault_page.sync_unlocked_paths(self.unlocked_sessions.keys())
+        self.refresh_dashboard()
+
+    def lock_all_vaults(self) -> None:
+        self.unlock_vault_page.lock(notify=False)
+        for session in self.unlocked_sessions.values():
+            session.clear()
+        self.unlocked_sessions.clear()
+        self.unlock_vault_page.sync_unlocked_paths()
         self.refresh_dashboard()
 
     def _add_page(self, key: str, page: QWidget) -> None:
@@ -304,12 +358,37 @@ class MainWindow(QMainWindow):
             )
             event.ignore()
             return
+        unlock_page = getattr(self, "unlock_vault_page", None)
+        if unlock_page is not None and unlock_page.is_authenticating():
+            QMessageBox.information(
+                self,
+                "Authentication in progress",
+                "Please wait for authentication to finish before closing.",
+            )
+            event.ignore()
+            return
+        if self.unlocked_sessions:
+            answer = QMessageBox.question(
+                self,
+                "Lock and close?",
+                "Lock unlocked vaults and clear their in-memory keys, then close?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+            self.lock_all_vaults()
         super().closeEvent(event)
 
     def navigate_to(self, key: str) -> None:
         """Navigate to a page by its stable navigation key."""
         if key not in self._rows:
             raise KeyError(key)
+        if key == "unlock":
+            self.unlock_vault_page.refresh_vaults(
+                self.registry.entries(), self.unlocked_sessions.keys()
+            )
         row = self._rows[key]
         if self.sidebar.currentRow() == row:
             self._show_page(key)
