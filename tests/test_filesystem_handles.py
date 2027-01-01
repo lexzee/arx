@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import threading
+import time
 import types
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -72,7 +75,7 @@ from app.filesystem import (
     NTStatusDirectoryNotEmpty,
     NTStatusObjectNameNotFound,
 )
-from app.vault import Vault
+from app.vault import Vault, vault_lock
 
 
 ACCESS = 0xC0000000  # GENERIC_READ | GENERIC_WRITE
@@ -269,6 +272,43 @@ def test_flush_retires_old_generation_without_breaking_other_handles(tmp_path):
     assert object_path.exists()
     ops.close(second)
     assert not object_path.exists()
+
+
+def test_retired_object_is_retried_on_a_later_close(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    ops, vault, _key = make_operations(tmp_path)
+    first = create_file(ops, "retry.txt", b"one")
+    second = ops.open("\\retry.txt", 0, ACCESS)
+    old_object = first.node.object_id
+    object_path = vault.objects_path / old_object
+
+    ops.overwrite(first, 0, False, 0)
+    ops.write(first, b"two", 0, False, False)
+    ops.flush(first)
+    ops.close(first)
+    assert object_path.exists()
+
+    original_unlink = Path.unlink
+    fail_deletion = True
+
+    def fail_transiently(path, *args, **kwargs):
+        if path == object_path and fail_deletion:
+            raise PermissionError(32, "The process cannot access the file")
+        return original_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_transiently)
+    ops.close(second)
+    assert object_path.exists()
+    assert old_object in ops._pending_object_deletions
+
+    # A later handle close retries pending deletions after the transient
+    # Windows-style failure has cleared.
+    fail_deletion = False
+    reopened = ops.open("\\retry.txt", 0, ACCESS)
+    ops.close(reopened)
+    assert not object_path.exists()
+    assert old_object not in ops._pending_object_deletions
 
 
 def test_single_creation_handle_releases_replaced_generation_on_close(tmp_path):
@@ -727,3 +767,136 @@ def test_set_delete_rejects_non_empty_directory(tmp_path):
 
     ops.close(child)
     ops.close(directory)
+
+
+def test_peer_mounts_share_namespace_and_preserve_disjoint_writes(tmp_path):
+    ops, vault, data_key = make_operations(tmp_path)
+    create_file(ops, "shared.txt", b"abcdef")
+    left = ops.open("\\shared.txt", 0, ACCESS)
+
+    # Use a distinct Vault and adapter instance to represent a second mount.
+    peer = ARXOperations(Vault(vault.path), data_key)
+    right = peer.open("\\shared.txt", 0, ACCESS)
+    assert left.node is right.node
+
+    ops.write(left, b"AB", 0, False, False)
+    peer.write(right, b"EF", 4, False, False)
+    ops.flush(left)
+    peer.flush(right)
+
+    assert vault.read_file_bytes("shared.txt", data_key) == b"ABcdEF"
+
+
+def test_peer_mount_overlapping_writes_use_last_write_order(tmp_path):
+    ops, vault, data_key = make_operations(tmp_path)
+    create_file(ops, "shared.txt", b"abcdef")
+    left = ops.open("\\shared.txt", 0, ACCESS)
+    peer = ARXOperations(Vault(vault.path), data_key)
+    right = peer.open("\\shared.txt", 0, ACCESS)
+
+    ops.write(left, b"LEFT", 1, False, False)
+    # This is the last overlapping write.  Flushing the other handle afterwards
+    # must not resurrect its stale independent buffer.
+    peer.write(right, b"RIGHT", 1, False, False)
+    # Flush the older left buffer last.  With independent buffers this would
+    # resurrect LEFT; a shared buffer must retain the last write, RIGHT.
+    peer.flush(right)
+    ops.flush(left)
+
+    assert vault.read_file_bytes("shared.txt", data_key) == b"aRIGHT"
+
+
+def test_vault_instances_serialize_metadata_read_modify_write(
+    tmp_path, monkeypatch
+):
+    _ops, vault, data_key = make_operations(tmp_path)
+    first = Vault(vault.path)
+    second = Vault(vault.path)
+    assert vault_lock(first) is vault_lock(second)
+
+    original_load = Vault._load_metadata
+    guard = threading.Lock()
+    start = threading.Barrier(2)
+    active = 0
+    maximum_active = 0
+
+    def measured_load(self, key):
+        nonlocal active, maximum_active
+        with guard:
+            active += 1
+            maximum_active = max(maximum_active, active)
+        try:
+            # Make an unlocked read-modify-write race observable without
+            # relying on thread scheduling luck.
+            time.sleep(0.01)
+            return original_load(self, key)
+        finally:
+            with guard:
+                active -= 1
+
+    monkeypatch.setattr(Vault, "_load_metadata", measured_load)
+
+    def create(vault_instance, name):
+        start.wait()
+        vault_instance.create_file(name, data_key)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(create, first, "first.txt"),
+            pool.submit(create, second, "second.txt"),
+        ]
+        for future in futures:
+            future.result(timeout=5)
+
+    assert maximum_active == 1
+    assert set(vault._load_metadata(data_key)["objects"]) == {
+        "first.txt", "second.txt"
+    }
+
+
+def test_peer_replacement_preserves_old_handle_and_object_lifetime(tmp_path):
+    ops, vault, data_key = make_operations(tmp_path)
+    source = create_file(ops, "source.txt", b"source")
+    old_handle = create_file(ops, "target.txt", b"destination")
+    old_object = old_handle.node.object_id
+    object_path = vault.objects_path / old_object
+    peer = ARXOperations(Vault(vault.path), data_key)
+    peer_old_handle = peer.open("\\target.txt", 0, ACCESS)
+
+    ops.rename(source, "\\source.txt", "\\target.txt", True)
+
+    assert not old_handle.node.attached
+    assert read_all(peer, peer_old_handle) == b"destination"
+    with pytest.raises(NTStatusAccessDenied):
+        peer.write(peer_old_handle, b"stale", 0, False, False)
+    ops.flush(old_handle)
+    assert vault.read_file_bytes("target.txt", data_key) == b"source"
+
+    ops.close(old_handle)
+    assert object_path.exists()
+    ops.close(peer_old_handle)
+    assert not object_path.exists()
+
+
+def test_peer_mounts_serialize_concurrent_namespace_changes(tmp_path):
+    first, vault, data_key = make_operations(tmp_path)
+    second = ARXOperations(Vault(vault.path), data_key)
+    start = threading.Barrier(2)
+
+    def create(ops, name):
+        start.wait()
+        return create_file(ops, name, name.encode("ascii"))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(create, first, "first.txt"),
+            pool.submit(create, second, "second.txt"),
+        ]
+        for future in futures:
+            future.result(timeout=5)
+
+    assert set(vault._load_metadata(data_key)["objects"]) == {
+        "first.txt", "second.txt"
+    }
+    assert read_all(first, first.open("\\second.txt", 0, ACCESS)) == b"second.txt"
+    assert read_all(second, second.open("\\first.txt", 0, ACCESS)) == b"first.txt"

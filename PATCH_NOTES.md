@@ -1,8 +1,9 @@
-# Lexzee Vault writable-mount milestone 3D
+# Lexzee Vault writable-mount milestone 3E
 
-This build adds stable open-handle identity, replacement handling, and a
-delete-on-close lifecycle on top of the writable rename and delete support
-from milestone 2.
+This build adds process-local concurrent-access coordination and consistent
+shared state for multiple mounts of the same vault, while preserving the stable
+open-handle identity, replacement handling, and delete-on-close lifecycle from
+milestone 3D.
 
 ## Rename, replacement, and handle identity
 
@@ -71,6 +72,33 @@ from milestone 2.
   actual WinFsp driver callback ordering remains subject to the Stage 3F
   Windows compatibility tests.
 
+## Concurrent access and consistency (Stage 3E)
+
+- All `Vault` metadata read-modify-write transactions for one vault path use a
+  shared process-local reentrant lock. Separate `Vault` instances and mount
+  adapters in the same Python process therefore cannot overwrite each other's
+  metadata updates. Metadata is still written through the authenticated
+  temporary-file + atomic replacement path.
+- Mount adapters for the same vault share the logical namespace, open-handle
+  references, pending object deletions, and file write states. A peer mount
+  sees creates, renames, replacements, and deletes through the other mount;
+  existing handles retain their Stage 3D identity and object-lifetime guards.
+- File handles for one logical entry share their edit buffer. Disjoint writes
+  are preserved, and overlapping writes use last-write-wins ordering. A flush
+  persists the shared buffer rather than allowing an older independent buffer
+  to overwrite a newer peer write.
+- A mount created while peer handles are open joins that live shared state. An
+  idle remount rebuilds its namespace from current encrypted metadata. The
+  process-local coordination is not a cross-process or distributed lock; separate
+  Python processes must not concurrently modify the same vault.
+- The callback-level tests cover peer namespaces, disjoint and overlapping
+  writes, and serialized metadata transactions. `tests/manual_stage3e.ps1`
+  adds Windows checks for concurrent positioned writes, stale flush ordering,
+  retired-object lifetime, and pending-delete retries. The manual harness runs
+  against one mounted vault; it does not treat two separate CLI mount processes
+  as shared-state peers. These checks do not replace Stage 3F Windows/WinFsp
+  validation.
+
 ## Supported operations
 
 - Rename files and directories, including case-only renames and full subtrees.
@@ -122,7 +150,8 @@ from milestone 2.
 - Replacing a non-empty directory.
 - Rename/delete of the vault root.
 - Full Windows timestamp and attribute semantics.
-- Concurrent independent write handles to the same file.
+- Cross-process concurrent modification of the same vault (the Stage 3E lock is
+  process-local).
 - Files larger than 64 MiB when opened for modification (existing RAM-buffer
   limit).
 
@@ -135,22 +164,29 @@ from milestone 2.
    files) before running `pip install -e .` if needed. The `winfspy` and
    `pywin32` dependencies are Windows-only.
 4. Run `python -m pytest -q` for the metadata, crypto/path, handle-lifetime,
-   and delete-on-close callback tests.
-5. On Windows, run the extended-API Stage 3C and Stage 3D manual harnesses
-   against a disposable vault, one harness at a time:
+   delete-on-close, and Stage 3E concurrency callback tests.
+5. On Windows, run the extended-API Stage 3C, Stage 3D, and Stage 3E manual
+   harnesses against a disposable vault, one harness at a time:
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\tests\manual_stage3c.ps1 `
      -Mount "V:" -VaultObjects ".\Vault\objects"
    powershell -ExecutionPolicy Bypass -File .\tests\manual_stage3d.ps1 `
      -Mount "V:" -VaultObjects ".\Vault\objects"
+   powershell -ExecutionPolicy Bypass -File .\tests\manual_stage3e.ps1 `
+     -Mount "V:" -VaultObjects ".\Vault\objects"
    ```
    The Stage 3D harness covers create/open with `FILE_FLAG_DELETE_ON_CLOSE`,
    delete cancellation, rename-before-close, empty-directory deletion, and
-   final-handle object reclamation. These driver checks are run in Stage 3F.
+   final-handle object reclamation. The Stage 3E harness covers concurrent
+   disjoint writes, overlapping writes with stale flush ordering, retired
+   object retention until the final handle closes, and subsequent cleanup
+   retries for Windows delete-pending objects. These driver checks are run in
+   Stage 3F.
 6. Unmount and remount; confirm rename/delete results and logical identities
    persist. Use the extended-API harness for open-handle cases: legacy
    `MoveFile`/`File.Delete` calls can be rejected by Windows even when the
    adapter's callback-level tests pass.
 
 The Python test suite and local callback smoke tests pass. Actual WinFsp driver
-integration still needs confirmation on the target Windows machine.
+integration, including concurrent callback ordering on Windows, still needs
+confirmation on the target Windows machine in Stage 3F.

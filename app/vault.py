@@ -1,8 +1,10 @@
 import json
 import os
 import shutil
+import threading
 import uuid
 
+from functools import wraps
 from pathlib import Path
 
 from .crypto import (
@@ -34,10 +36,69 @@ from .paths import (
 )
 
 
+# Metadata updates are read-modify-write transactions.  A process-local lock
+# shared by Vault instances and mount adapters prevents two peer mounts from
+# overwriting each other's authenticated metadata.  This is deliberately not
+# presented as a cross-process or distributed locking mechanism.
+_VAULT_LOCKS = {}
+_VAULT_LOCKS_GUARD = threading.RLock()
+
+
+def vault_path_key(vault) -> str:
+    """Return a stable, case-normalized key for a vault path."""
+    try:
+        path = str(vault.path.resolve())
+    except (AttributeError, OSError):
+        path = str(vault.path)
+    return os.path.normcase(path)
+
+
+def vault_lock(vault):
+    """Return the process-local metadata lock for a vault path."""
+    key = vault_path_key(vault)
+    with _VAULT_LOCKS_GUARD:
+        lock = _VAULT_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _VAULT_LOCKS[key] = lock
+        return lock
+
+
+def _with_vault_lock(method):
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        with vault_lock(self):
+            return method(self, *args, **kwargs)
+
+    return wrapped
+
+
+def _synchronize_vault_methods(cls):
+    """Serialize complete metadata transactions, not just file replacement."""
+    for name in (
+        "create_file",
+        "create_directory",
+        "replace_file_bytes",
+        "read_file_bytes",
+        "rename_path",
+        "delete_path",
+        "collect_orphan_objects",
+        "add_file",
+        "extract_file",
+        "update_file_info",
+        "destroy",
+        "_load_metadata",
+        "_save_metadata",
+    ):
+        setattr(cls, name, _with_vault_lock(getattr(cls, name)))
+    return cls
+
+
 class VaultError(Exception):
     pass
 
 
+@_synchronize_vault_methods
 class Vault:
     def __init__(self, path: Path):
         self.path = path
@@ -558,20 +619,8 @@ class Vault:
 
         try:
             relative_name = validate_vault_name(relative_name)
-
-            metadata = decrypt_metadata(
-                self.metadata_path.read_bytes(),
-                data_key,
-                self.vault_id,
-            )
-
-            if not isinstance(metadata, dict):
-                raise VaultError("Invalid vault metadata")
-
-            objects = metadata.get("objects")
-
-            if not isinstance(objects, dict):
-                raise VaultError("Invalid objects index")
+            metadata = self._load_metadata(data_key)
+            objects = metadata["objects"]
 
             # Reject duplicate names, including case-insensitive collisions.
             new_key = vault_name_collision_key(relative_name)
@@ -592,24 +641,7 @@ class Vault:
             try:
                 objects[relative_name] = object_id
 
-                encrypted_metadata = encrypt_metadata(
-                    metadata,
-                    data_key,
-                    self.vault_id,
-                )
-
-                temporary = self.metadata_path.with_suffix(".tmp")
-
-                try:
-                    with temporary.open("xb") as file:
-                        file.write(encrypted_metadata)
-                        file.flush()
-                        os.fsync(file.fileno())
-
-                    os.replace(temporary, self.metadata_path)
-
-                finally:
-                    temporary.unlink(missing_ok=True)
+                self._save_metadata(metadata, data_key)
 
             except Exception:
                 destination.unlink(missing_ok=True)
@@ -627,26 +659,18 @@ class Vault:
     ):
         try:
             relative_name = validate_vault_name(relative_name)
+            metadata = self._load_metadata(data_key)
+            objects = metadata["objects"]
+            object_value = objects.get(relative_name)
 
-            metadata = decrypt_metadata(
-                self.metadata_path.read_bytes(),
-                data_key,
-                self.vault_id,
-            )
-
-            if not isinstance(metadata, dict):
-                raise VaultError("Invalid vault metadata")
-
-            objects = metadata.get("objects")
-
-            if not isinstance(objects, dict):
-                raise VaultError("Invalid objects index")
-
-            object_id = objects.get(relative_name)
-
-            if object_id is None:
+            if object_value is None:
                 raise VaultError("File does not exist in vault")
 
+            object_id = (
+                object_value
+                if isinstance(object_value, str)
+                else object_value["id"]
+            )
             object_id = validate_object_id(object_id)
 
             encrypted_file = self.objects_path / object_id

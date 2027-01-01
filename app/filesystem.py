@@ -12,6 +12,7 @@ import threading
 import uuid
 import weakref
 from dataclasses import dataclass, field
+from functools import wraps
 from pathlib import Path, PureWindowsPath
 
 from cryptography.exceptions import InvalidTag
@@ -23,7 +24,7 @@ from .paths import (
     validate_vault_name,
     vault_name_collision_key,
 )
-from .vault import VaultError
+from .vault import VaultError, vault_lock, vault_path_key
 
 try:
     from winfspy import (
@@ -169,6 +170,58 @@ class OpenContext:
             self._is_new = value
 
 
+class _VaultSharedState:
+    """Process-local coherent state shared by mounts of one vault."""
+
+    def __init__(self, lock):
+        self.lock = lock
+        self.root = PureWindowsPath("\\")
+        self.nodes = {self.root: VaultNode(self.root, True)}
+        self.folded_paths = {str(self.root).casefold(): self.root}
+        self.open_handles: dict[str, int] = {}
+        self.open_contexts: list[OpenContext] = []
+        self.file_write_states: dict[str, FileWriteState] = {}
+        self.pending_object_deletions: set[str] = set()
+        self.initialized = False
+
+
+def _with_operation_lock(method):
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapped
+
+
+def _synchronize_operation_callbacks(cls):
+    """Serialize complete callbacks on the shared per-vault reentrant lock."""
+    for name in (
+        "create",
+        "open",
+        "cleanup",
+        "close",
+        "read",
+        "write",
+        "set_file_size",
+        "overwrite",
+        "flush",
+        "get_file_info",
+        "set_basic_info",
+        "rename",
+        "get_security",
+        "set_security",
+        "read_directory",
+        "get_security_by_name",
+        "get_dir_info_by_name",
+        "can_delete",
+        "set_delete",
+        "get_volume_info",
+    ):
+        setattr(cls, name, _with_operation_lock(getattr(cls, name)))
+    return cls
+
+
 def _canonical_windows_path(file_name: str) -> PureWindowsPath:
     """Convert WinFsp's rooted Windows path into our canonical key."""
     path = PureWindowsPath(file_name)
@@ -300,10 +353,16 @@ def _scan_encrypted_object(path: Path):
     return total_plaintext, tuple(offsets), tuple(lengths), nonce_prefix
 
 
+@_synchronize_operation_callbacks
 class ARXOperations(BaseFileSystemOperations):
     """Writable virtual view over one authenticated ARX."""
 
     MAX_EDIT_SIZE = 64 * 1024 * 1024
+
+    # Weak values let an idle runtime disappear after its last mount adapter is
+    # released, allowing a later remount to rebuild from current metadata.
+    _shared_states = weakref.WeakValueDictionary()
+    _shared_states_lock = threading.RLock()
 
     # A vault can be mounted more than once in a process.  Keep weak references
     # to active adapters so orphan collection and final-close reclamation do
@@ -316,61 +375,101 @@ class ARXOperations(BaseFileSystemOperations):
         self.vault = vault
         self._data_key = data_key
         self._aes = AESGCM(data_key)
-        self._lock = threading.RLock()
         self._security = SecurityDescriptor.from_string(
             "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)"
         )
-        self._root = PureWindowsPath("\\")
-        self._nodes: dict[PureWindowsPath, VaultNode] = {
-            self._root: VaultNode(self._root, True)
-        }
-        self._folded_paths: dict[str, PureWindowsPath] = {
-            str(self._root).casefold(): self._root
-        }
-        self._open_handles: dict[str, int] = {}
+        self._shared_state_key, self._shared_state = self._acquire_shared_state(
+            vault, data_key
+        )
+        self._lock = self._shared_state.lock
+        self._root = self._shared_state.root
+        self._nodes = self._shared_state.nodes
+        self._folded_paths = self._shared_state.folded_paths
+        self._open_handles = self._shared_state.open_handles
         # Unlike _open_handles, this includes directory contexts and contexts
         # whose file has no encrypted object.  Delete-on-close must account for
         # every handle, not only encrypted-file references.
-        self._open_contexts: list[OpenContext] = []
-        self._file_write_states: dict[str, FileWriteState] = {}
-        self._pending_object_deletions: set[str] = set()
+        self._open_contexts = self._shared_state.open_contexts
+        self._file_write_states = self._shared_state.file_write_states
+        self._pending_object_deletions = (
+            self._shared_state.pending_object_deletions
+        )
         self._trace_next_open_id = 0
         self._trace_debug = False
 
         with self._active_instances_lock:
             self._active_instances.add(self)
         try:
-            # With no peer retaining an unlinked object, objects from prior
-            # sessions are safe to collect.  If a peer has pending objects,
-            # defer fallback cleanup rather than risking one of its handles.
-            peers = self._active_peers(self)
-            if not any(peer._pending_object_deletions for peer in peers):
-                self.vault.collect_orphan_objects(data_key)
-            self._build_index(data_key)
-            self._volume_info = {
-                "total_size": max(
-                    1024**3,
-                    sum(
-                        n.file_size
-                        for n in self._nodes.values()
-                        if not n.is_directory
-                    ),
-                ),
-                "free_size": max(
-                    0,
-                    1024**3
-                    - sum(
-                        n.file_size
-                        for n in self._nodes.values()
-                        if not n.is_directory
-                    ),
-                ),
-                "volume_label": "ARX",
-            }
+            with self._lock:
+                # Live mounts share one namespace.  If no contexts are open,
+                # rebuilding is safe and ensures an idle remount observes any
+                # metadata written through a direct Vault caller since the
+                # previous mount.
+                if not self._shared_state.initialized or not self._open_contexts:
+                    self._reset_shared_namespace()
+                    peers = self._active_peers(self)
+                    if not any(
+                        peer._pending_object_deletions for peer in peers
+                    ):
+                        self.vault.collect_orphan_objects(data_key)
+                    self._build_index(data_key)
+                    self._refresh_volume_info()
+                    self._shared_state.initialized = True
+                else:
+                    self._refresh_volume_info()
         except Exception:
+            with self._lock:
+                if not self._shared_state.initialized:
+                    self._reset_shared_namespace()
             with self._active_instances_lock:
                 self._active_instances.discard(self)
             raise
+
+    @staticmethod
+    def _vault_key(vault):
+        try:
+            vault_id = vault.vault_id
+        except (AttributeError, OSError):
+            vault_id = None
+        return vault_path_key(vault), vault_id
+
+    @classmethod
+    def _acquire_shared_state(cls, vault, data_key: bytes):
+        # Never share decrypted state across different keys, even if a vault
+        # path and identifier are reused.  The fingerprint is not the key.
+        key = (*cls._vault_key(vault), hashlib.sha256(data_key).hexdigest())
+        with cls._shared_states_lock:
+            state = cls._shared_states.get(key)
+            if state is None:
+                state = _VaultSharedState(vault_lock(vault))
+                cls._shared_states[key] = state
+            return key, state
+
+    def _reset_shared_namespace(self) -> None:
+        """Clear a partial or idle namespace before rebuilding it."""
+        shared = self._shared_state
+        shared.nodes.clear()
+        shared.folded_paths.clear()
+        root_node = VaultNode(shared.root, True)
+        shared.nodes[shared.root] = root_node
+        shared.folded_paths[str(shared.root).casefold()] = shared.root
+        shared.open_handles.clear()
+        shared.open_contexts.clear()
+        shared.file_write_states.clear()
+        shared.pending_object_deletions.clear()
+        shared.initialized = False
+
+    def _refresh_volume_info(self) -> None:
+        file_size = sum(
+            node.file_size
+            for node in self._nodes.values()
+            if not node.is_directory
+        )
+        self._volume_info = {
+            "total_size": max(1024**3, file_size),
+            "free_size": max(0, 1024**3 - file_size),
+            "volume_label": "ARX",
+        }
 
     def _build_index(self, data_key: bytes) -> None:
         from .crypto import decrypt_metadata
@@ -661,7 +760,7 @@ class ARXOperations(BaseFileSystemOperations):
                 return
 
             context.closed = True
-            self._open_contexts = [
+            self._open_contexts[:] = [
                 item for item in self._open_contexts if item is not context
             ]
             state = context.write_state
@@ -1296,21 +1395,14 @@ class ARXOperations(BaseFileSystemOperations):
 
     @classmethod
     def _active_peers(cls, source) -> list:
-        try:
-            vault_key = str(source.vault.path.resolve())
-        except (OSError, AttributeError):
-            vault_key = str(source.vault.path)
+        vault_key = vault_path_key(source.vault)
         with cls._active_instances_lock:
             instances = list(cls._active_instances)
         peers = []
         for instance in instances:
             if instance is source:
                 continue
-            try:
-                peer_key = str(instance.vault.path.resolve())
-            except (OSError, AttributeError):
-                peer_key = str(instance.vault.path)
-            if peer_key == vault_key:
+            if vault_path_key(instance.vault) == vault_key:
                 peers.append(instance)
         return peers
 
