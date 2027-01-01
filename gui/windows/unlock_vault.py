@@ -24,6 +24,7 @@ class UnlockVaultPage(QWidget):
     lock_requested = Signal(str)
     mount_requested = Signal(str)
     authentication_failed = Signal()
+    authentication_settled = Signal()
 
     def __init__(
         self, registry=None, on_back=None, sessions=None, parent=None
@@ -309,6 +310,9 @@ class UnlockVaultPage(QWidget):
             self._worker = None
             self._set_busy(False)
             worker.deleteLater()
+            # Let the main window resume any deferred security operation only
+            # after the authentication worker has released its reference.
+            self.authentication_settled.emit()
 
     def _show_error(self, message: str) -> None:
         self.error_label.setText(message)

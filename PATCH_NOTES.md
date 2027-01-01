@@ -98,6 +98,27 @@ transaction locking while keeping mount-only state explicitly process-local.
   failed-unmount cleanup, and key zeroization. Actual drive-letter mounting and
   native WinFsp shutdown still require validation on the Windows target.
 
+## GUI Stage 6 — Security Behavior Settings
+
+- Replace the Settings placeholder with a security preferences page. The
+  default inactivity auto-lock is 5 minutes; Off, 15-minute, and 30-minute
+  choices are also available. Keyboard, mouse, and wheel activity resets the
+  timer, and changing the timeout applies immediately after saving.
+- Preferences are stored in a separate versioned `security.json` file under the
+  platform user configuration directory. The store validates its contents and
+  uses atomic replacement. It contains no passwords, data keys, vault paths, or
+  unlocked-session state.
+- Automatic locking can unmount mounted vaults before clearing their keys (the
+  default), or skip mounted vaults and leave them unlocked. The unmount-first
+  option uses the existing worker lifecycle: a key is zeroized only after
+  `FileSystem.stop()` completes, and a failed unmount preserves the session and
+  requires an explicit retry. Auto-lock also waits for in-flight authentication
+  or mount operations rather than clearing keys underneath them.
+- Tests cover preference persistence and validation, timer setup and activity
+  reset, automatic locking, deferred mount handling, mounted-vault cleanup
+  ordering, and failed-unmount safety. Native Windows mounting remains a separate
+  integration validation requirement.
+
 ## Rename, replacement, and handle identity
 
 - A logical vault entry has an identity separate from its encrypted object ID.

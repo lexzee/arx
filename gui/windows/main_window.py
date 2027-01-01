@@ -1,9 +1,10 @@
 """Main desktop window, sidebar navigation, and vault registry dashboard."""
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
+    QApplication,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -24,6 +25,11 @@ from gui.services.mount_service import (
     mount_supported,
     normalize_mountpoint,
 )
+from gui.services.security_settings import (
+    SecuritySettings,
+    SecuritySettingsError,
+    SecuritySettingsStore,
+)
 from gui.services.vault_registry import (
     VaultRegistry,
     VaultRegistryError,
@@ -31,6 +37,7 @@ from gui.services.vault_registry import (
 )
 from gui.windows.create_vault import CreateVaultPage
 from gui.windows.dashboard import DashboardPage
+from gui.windows.settings_page import SettingsPage
 from gui.windows.unlock_vault import UnlockVaultPage
 from gui.windows.vault_manager import VaultManagerPage
 from gui.workers.mount_worker import MountVaultWorker, UnmountVaultWorker
@@ -80,7 +87,7 @@ class MainWindow(QMainWindow):
         ("settings", "Settings"),
     )
 
-    def __init__(self, parent=None, registry=None):
+    def __init__(self, parent=None, registry=None, settings_store=None):
         super().__init__(parent)
         self.setObjectName("mainWindow")
         self.setWindowTitle("LEXZEE VAULT - Encrypted storage")
@@ -97,6 +104,16 @@ class MainWindow(QMainWindow):
             self.registry.load()
         except VaultRegistryError as exc:
             self.registry_error = str(exc)
+        self.settings_store = (
+            settings_store if settings_store is not None else SecuritySettingsStore()
+        )
+        self.settings_error = None
+        try:
+            self.security_settings = self.settings_store.load()
+        except SecuritySettingsError as exc:
+            # Use safe defaults if a damaged preference file cannot be read.
+            self.security_settings = SecuritySettings()
+            self.settings_error = str(exc)
         self.unlocked_sessions = {}
         self.mounted_vaults = {}
         # Public alias for callers that want to inspect active mount records.
@@ -106,6 +123,10 @@ class MainWindow(QMainWindow):
         self._pending_locks = set()
         self._lock_all_when_ready = False
         self._close_when_ready = False
+        self._auto_lock_pending = False
+        self.auto_lock_timer = QTimer(self)
+        self.auto_lock_timer.setSingleShot(True)
+        self.auto_lock_timer.timeout.connect(self._request_auto_lock)
 
         central = QWidget()
         central.setObjectName("centralWidget")
@@ -149,6 +170,11 @@ class MainWindow(QMainWindow):
         self.sidebar.currentRowChanged.connect(self._on_navigation_changed)
         self.sidebar.setCurrentRow(0)
         self.refresh_dashboard()
+        application = QApplication.instance()
+        if application is not None:
+            # Activity anywhere in the application resets the inactivity timer.
+            application.installEventFilter(self)
+        self._sync_auto_lock_timer()
 
     @property
     def current_page_key(self) -> str:
@@ -233,6 +259,9 @@ class MainWindow(QMainWindow):
         self.unlock_vault_page.authentication_failed.connect(
             self.refresh_dashboard
         )
+        self.unlock_vault_page.authentication_settled.connect(
+            self._maybe_run_auto_lock
+        )
         self._add_page("unlock", self.unlock_vault_page)
 
         self.vault_manager_page = VaultManagerPage(
@@ -245,13 +274,14 @@ class MainWindow(QMainWindow):
         self.vault_manager_page.unmount_requested.connect(self._unmount_vault)
         self._add_page("manager", self.vault_manager_page)
 
-        settings_page = PlaceholderPage(
-            "Settings",
-            "Application preferences and security options will be added in "
-            "a later GUI stage.",
-            lambda: self.navigate_to("dashboard"),
+        self.settings_page = SettingsPage(
+            settings=self.security_settings,
+            on_back=lambda: self.navigate_to("dashboard"),
         )
-        self._add_page("settings", settings_page)
+        self.settings_page.save_requested.connect(self._save_security_settings)
+        if self.settings_error:
+            self.settings_page.show_error(self.settings_error)
+        self._add_page("settings", self.settings_page)
 
     def _open_unlock_page(self, path: str = "") -> None:
         self.navigate_to("unlock")
@@ -327,6 +357,108 @@ class MainWindow(QMainWindow):
     def _refresh_mount_state(self) -> None:
         self.refresh_dashboard()
         self._refresh_manager()
+        self._sync_auto_lock_timer()
+
+    def _save_security_settings(self, settings: SecuritySettings) -> bool:
+        try:
+            self.settings_store.save(settings)
+        except SecuritySettingsError as exc:
+            self.settings_page.show_error(str(exc))
+            return False
+        self.security_settings = settings
+        self.settings_error = None
+        self.settings_page.show_saved()
+        if not settings.auto_lock_minutes:
+            self._auto_lock_pending = False
+            self.auto_lock_timer.stop()
+        else:
+            self._restart_auto_lock_timer()
+        return True
+
+    def eventFilter(self, watched, event) -> bool:
+        if event.type() in (
+            QEvent.Type.MouseButtonPress,
+            QEvent.Type.KeyPress,
+            QEvent.Type.Wheel,
+        ):
+            self.note_user_activity()
+        return super().eventFilter(watched, event)
+
+    def note_user_activity(self) -> None:
+        """Restart inactivity locking after genuine keyboard/mouse activity."""
+        if (
+            self._auto_lock_pending
+            or self._lock_all_when_ready
+            or self._close_when_ready
+        ):
+            return
+        self._restart_auto_lock_timer()
+
+    def _restart_auto_lock_timer(self) -> None:
+        if (
+            self._auto_lock_pending
+            or self._lock_all_when_ready
+            or self._close_when_ready
+            or not self.unlocked_sessions
+            or not self.security_settings.auto_lock_minutes
+        ):
+            self.auto_lock_timer.stop()
+            return
+        self.auto_lock_timer.start(
+            self.security_settings.auto_lock_minutes * 60 * 1000
+        )
+
+    def _sync_auto_lock_timer(self) -> None:
+        """Start a timer for a new session without resetting an existing one."""
+        if (
+            self._auto_lock_pending
+            or self._lock_all_when_ready
+            or self._close_when_ready
+            or not self.unlocked_sessions
+            or not self.security_settings.auto_lock_minutes
+        ):
+            self.auto_lock_timer.stop()
+        elif not self.auto_lock_timer.isActive():
+            self.auto_lock_timer.start(
+                self.security_settings.auto_lock_minutes * 60 * 1000
+            )
+
+    def _request_auto_lock(self) -> None:
+        if not self.unlocked_sessions or not self.security_settings.auto_lock_minutes:
+            return
+        # A timeout is a security operation, not user activity.  Do not let
+        # subsequent events cancel it while cleanup is in progress.
+        self._auto_lock_pending = True
+        self.auto_lock_timer.stop()
+        self._maybe_run_auto_lock()
+
+    def _maybe_run_auto_lock(self) -> None:
+        if not self._auto_lock_pending:
+            return
+        if self._lock_all_when_ready or self._close_when_ready:
+            self._auto_lock_pending = False
+            return
+        if self.unlock_vault_page.is_authenticating() or self._mount_workers:
+            # A key must remain available until any in-flight operation has
+            # finished.  Worker completion signals call this method again.
+            return
+        if self.security_settings.unmount_mounted_on_auto_lock:
+            self._auto_lock_pending = False
+            if not self.lock_all_vaults():
+                # A race with a worker can be retried from its completion
+                # signal without ever clearing a key prematurely.
+                self._auto_lock_pending = True
+            return
+
+        # Optional mounted-vault cleanup preference: locked sessions are those
+        # which are not mounted or already being unmounted.  Mounted sessions
+        # remain unlocked rather than risking an active filesystem.
+        for key in list(self.unlocked_sessions):
+            if key in self.mounted_vaults or key in self._unmount_workers:
+                continue
+            self._clear_session(key)
+        self._auto_lock_pending = False
+        self._sync_auto_lock_timer()
 
     def refresh_dashboard(self) -> None:
         error = self.registry_error
@@ -357,6 +489,7 @@ class MainWindow(QMainWindow):
             existing.clear()
         self.unlocked_sessions[key] = session
         self._refresh_mount_state()
+        self._restart_auto_lock_timer()
 
     def _mount_vault(self, path: str, mountpoint: str) -> bool:
         """Start a background mount for an unlocked vault."""
@@ -443,6 +576,7 @@ class MainWindow(QMainWindow):
             worker.deleteLater()
             self._refresh_mount_state()
             self._maybe_finish_lock_all()
+            self._maybe_run_auto_lock()
 
     def _unmount_vault(self, path: str, lock_after: bool = False) -> bool:
         """Stop a mount, optionally clearing its session after it stops."""
@@ -484,6 +618,9 @@ class MainWindow(QMainWindow):
         mount = self.mounted_vaults.get(key)
         try:
             if worker.error:
+                # A failed cleanup requires an explicit retry.  Do not leave an
+                # automatic lock request pending and immediately retry it.
+                self._auto_lock_pending = False
                 # Preserve the mount record for recovery after a failed stop.
                 if mount is None and worker.filesystem is not None:
                     self.mounted_vaults[key] = VaultMount(
@@ -512,6 +649,7 @@ class MainWindow(QMainWindow):
             worker.deleteLater()
             self._refresh_mount_state()
             self._maybe_finish_lock_all()
+            self._maybe_run_auto_lock()
 
     def _clear_session(self, key: str) -> bool:
         session = self.unlocked_sessions.pop(key, None)
@@ -532,6 +670,7 @@ class MainWindow(QMainWindow):
             session.clear()
         self.unlocked_sessions.clear()
         self._pending_locks.clear()
+        self._auto_lock_pending = False
         self.unlock_vault_page.sync_unlocked_paths()
         self._refresh_mount_state()
         return True

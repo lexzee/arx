@@ -18,6 +18,7 @@ from gui.main import create_application
 from app.state import StateError
 from app.vault import Vault, VaultError
 from gui.resources import load_stylesheet
+from gui.services.security_settings import SecuritySettings, SecuritySettingsStore
 from gui.services.vault_registry import VaultRegistry
 from gui.windows.create_vault import CreateVaultPage, validate_password
 from gui.windows.main_window import MainWindow
@@ -37,6 +38,15 @@ def application():
     app.setStyleSheet(load_stylesheet())
     yield app
     app.processEvents()
+
+
+@pytest.fixture(autouse=True)
+def isolate_security_settings(monkeypatch, tmp_path):
+    """Keep every GUI test away from the real user configuration directory."""
+    monkeypatch.setattr(
+        "gui.services.security_settings.default_security_settings_path",
+        lambda: tmp_path / "security.json",
+    )
 
 
 def close_window(window) -> None:
@@ -781,3 +791,240 @@ def test_mount_worker_rejects_non_windows_without_loading_engine(
     assert worker.filesystem is None
     assert bytes(session.data_key) == b"k" * 32
     session.clear()
+
+
+def test_security_preferences_are_saved_and_reloaded(
+    application, tmp_path
+):
+    registry = VaultRegistry(tmp_path / "registry.json")
+    store = SecuritySettingsStore(tmp_path / "security.json")
+    window = MainWindow(registry=registry, settings_store=store)
+    reloaded = None
+    try:
+        assert window.security_settings == SecuritySettings()
+        window.navigate_to("settings")
+        page = window.settings_page
+        assert page.auto_lock_combo.currentData() == 5
+        assert page.unmount_mounted_checkbox.isChecked()
+        page.auto_lock_combo.setCurrentIndex(
+            page.auto_lock_combo.findData(15)
+        )
+        page.unmount_mounted_checkbox.setChecked(False)
+        page.save_button.click()
+        application.processEvents()
+
+        expected = SecuritySettings(
+            auto_lock_minutes=15,
+            unmount_mounted_on_auto_lock=False,
+        )
+        assert store.load() == expected
+        assert page.status_label.text() == "Security preferences saved."
+        raw = store.storage_path.read_text(encoding="utf-8")
+        assert "auto_lock_minutes" in raw
+        assert "password" not in raw.lower()
+        assert "data_key" not in raw.lower()
+
+        reloaded = MainWindow(registry=registry, settings_store=store)
+        assert reloaded.security_settings == expected
+        assert reloaded.settings_page.auto_lock_combo.currentData() == 15
+        assert not reloaded.settings_page.unmount_mounted_checkbox.isChecked()
+    finally:
+        if reloaded is not None:
+            close_window(reloaded)
+        close_window(window)
+
+
+def test_auto_lock_timer_clears_unmounted_sessions(
+    application, tmp_path, monkeypatch
+):
+    window, _vault, session, key = _unlocked_window(
+        application, tmp_path, monkeypatch, "Auto Lock Vault"
+    )
+    key = session.data_key
+    try:
+        assert window.auto_lock_timer.isActive()
+        assert window.auto_lock_timer.interval() == 5 * 60 * 1000
+        window.note_user_activity()
+        assert window.auto_lock_timer.isActive()
+
+        window.auto_lock_timer.timeout.emit()
+        application.processEvents()
+        assert not window.unlocked_sessions
+        assert key == b"\0" * 32
+        assert session.data_key is None
+        assert not window.auto_lock_timer.isActive()
+    finally:
+        window.lock_all_vaults()
+        close_window(window)
+
+
+def test_auto_lock_unmounts_before_zeroizing_key(
+    application, tmp_path, monkeypatch
+):
+    _enable_fake_mounting(monkeypatch)
+    window, vault, session, key = _unlocked_window(
+        application, tmp_path, monkeypatch, "Auto Lock Mounted Vault"
+    )
+    key = session.data_key
+    filesystem = _FakeFileSystem()
+    calls = []
+    _fake_mount(monkeypatch, filesystem, calls)
+    stop_gate = threading.Event()
+    filesystem.stop_gate = stop_gate
+    try:
+        assert window._mount_vault(str(vault), "V:")
+        wait_for_mount_idle(application, window)
+        assert window.mounted_vaults
+
+        window.auto_lock_timer.timeout.emit()
+        deadline = time.monotonic() + 5
+        while filesystem.stop_calls == 0 and time.monotonic() < deadline:
+            application.processEvents()
+            time.sleep(0.01)
+        assert filesystem.stop_calls == 1
+        assert bytes(session.data_key) == key
+        assert window.unlocked_sessions
+        assert window.mounted_vaults
+
+        stop_gate.set()
+        wait_for_mount_idle(application, window)
+        application.processEvents()
+        assert filesystem.stopped
+        assert not window.mounted_vaults
+        assert not window.unlocked_sessions
+        assert key == b"\0" * 32
+    finally:
+        stop_gate.set()
+        window.lock_all_vaults()
+        wait_for_mount_idle(application, window)
+        close_window(window)
+
+
+def test_auto_lock_can_leave_mounted_vaults_unlocked(
+    application, tmp_path, monkeypatch
+):
+    _enable_fake_mounting(monkeypatch)
+    window, vault, session, key = _unlocked_window(
+        application, tmp_path, monkeypatch, "Skip Mounted Auto Lock"
+    )
+    window.security_settings = SecuritySettings(
+        auto_lock_minutes=5,
+        unmount_mounted_on_auto_lock=False,
+    )
+    filesystem = _FakeFileSystem()
+    calls = []
+    _fake_mount(monkeypatch, filesystem, calls)
+    try:
+        assert window._mount_vault(str(vault), "V:")
+        wait_for_mount_idle(application, window)
+        window.auto_lock_timer.timeout.emit()
+        application.processEvents()
+        assert window.mounted_vaults
+        assert window.unlocked_sessions
+        assert bytes(session.data_key) == key
+        assert not filesystem.stopped
+    finally:
+        window.security_settings = SecuritySettings()
+        window.lock_all_vaults()
+        wait_for_mount_idle(application, window)
+        close_window(window)
+
+
+def test_auto_lock_waits_for_inflight_mount(
+    application, tmp_path, monkeypatch
+):
+    _enable_fake_mounting(monkeypatch)
+    window, vault, session, key = _unlocked_window(
+        application, tmp_path, monkeypatch, "Deferred Auto Lock"
+    )
+    key = session.data_key
+    filesystem = _FakeFileSystem()
+    mount_started = threading.Event()
+    mount_gate = threading.Event()
+
+    def blocked_mount(_vault, _data_key, _mountpoint):
+        mount_started.set()
+        assert mount_gate.wait(5)
+        return filesystem
+
+    monkeypatch.setattr("gui.workers.mount_worker.mount_vault", blocked_mount)
+    try:
+        assert window._mount_vault(str(vault), "V:")
+        deadline = time.monotonic() + 5
+        while not mount_started.is_set() and time.monotonic() < deadline:
+            application.processEvents()
+            time.sleep(0.01)
+        assert mount_started.is_set()
+        window.auto_lock_timer.timeout.emit()
+        application.processEvents()
+        assert window._auto_lock_pending
+        assert bytes(session.data_key) == key
+
+        mount_gate.set()
+        wait_for_mount_idle(application, window)
+        application.processEvents()
+        assert filesystem.stopped
+        assert not window.mounted_vaults
+        assert not window.unlocked_sessions
+        assert key == b"\0" * 32
+    finally:
+        mount_gate.set()
+        window.lock_all_vaults()
+        wait_for_mount_idle(application, window)
+        close_window(window)
+
+
+def test_disabling_auto_lock_cancels_pending_timeout(
+    application, tmp_path, monkeypatch
+):
+    window, _vault, _session, _key = _unlocked_window(
+        application, tmp_path, monkeypatch, "Disabled Auto Lock"
+    )
+    try:
+        window._auto_lock_pending = True
+        window.auto_lock_timer.start(1000)
+        window.navigate_to("settings")
+        page = window.settings_page
+        page.auto_lock_combo.setCurrentIndex(
+            page.auto_lock_combo.findData(0)
+        )
+        page.save_button.click()
+        application.processEvents()
+        assert window.security_settings.auto_lock_minutes == 0
+        assert not window._auto_lock_pending
+        assert not window.auto_lock_timer.isActive()
+        window.auto_lock_timer.timeout.emit()
+        assert window.unlocked_sessions
+    finally:
+        window.lock_all_vaults()
+        close_window(window)
+
+
+def test_failed_auto_lock_unmount_preserves_session_without_retry(
+    application, tmp_path, monkeypatch
+):
+    _enable_fake_mounting(monkeypatch)
+    window, vault, session, key = _unlocked_window(
+        application, tmp_path, monkeypatch, "Failed Auto Lock"
+    )
+    key = session.data_key
+    filesystem = _FakeFileSystem()
+    filesystem.stop_error = RuntimeError("auto unmount failed")
+    calls = []
+    _fake_mount(monkeypatch, filesystem, calls)
+    try:
+        assert window._mount_vault(str(vault), "V:")
+        wait_for_mount_idle(application, window)
+        window.auto_lock_timer.timeout.emit()
+        wait_for_mount_idle(application, window)
+        application.processEvents()
+        assert filesystem.stop_calls == 1
+        assert window.mounted_vaults
+        assert window.unlocked_sessions
+        assert bytes(session.data_key) == key
+        assert not window._auto_lock_pending
+    finally:
+        filesystem.stop_error = None
+        window.lock_all_vaults()
+        wait_for_mount_idle(application, window)
+        close_window(window)
