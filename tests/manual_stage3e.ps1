@@ -443,12 +443,21 @@ function Assert-ObjectPresent {
 }
 
 function Assert-ObjectRemoved {
-    param($ObjectName, [string]$Message)
+    param(
+        $ObjectName,
+        [string]$Message,
+        [string]$RetryPath = ""
+    )
     for ($attempt = 0; $attempt -lt 100; $attempt++) {
         $after = Get-ObjectSet
         if (-not $after.ContainsKey($ObjectName)) {
             Write-Host "PASS: $Message"
             return
+        }
+        if ($RetryPath) {
+            # Each poll gives the adapter another Close callback to retry a
+            # pending Windows delete-pending unlink after Dispose returns.
+            Read-ArxFile $RetryPath | Out-Null
         }
         Start-Sleep -Milliseconds 50
     }
@@ -592,10 +601,14 @@ finally {
     Close-ArxHandle $right -Reason "stage3e-lifetime-final-close"
     Close-ArxHandle $left -Reason "stage3e-lifetime-first-finally"
 }
-Assert-ObjectRemoved $oldObject `
-    "Final handle close reclaims the retired generation"
+# Dispose can return before WinFsp completes Cleanup/Close.  Reading and
+# closing the current generation provides subsequent adapter callbacks to
+# retry a pending Windows delete-pending unlink after the final handle closes.
 Assert-Equal (Read-ArxFile $lifetimePath) "after" `
-    "The replacement generation remains readable after reclamation"
+    "The replacement generation is current before reclamation"
+Assert-ObjectRemoved $oldObject `
+    -Message "Final handle close and subsequent cleanup retries reclaim the retired generation" `
+    -RetryPath $lifetimePath
 
 Write-ArxTrace "all-stage3e-checks-passed"
 Write-Host "`nAll Stage 3E manual checks passed."

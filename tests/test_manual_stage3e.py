@@ -39,7 +39,15 @@ def test_harness_checks_last_write_order_and_retired_object_lifetime():
     assert 'Assert-Equal (Read-ArxFile $overlapPath) "aRIGHT"' in script
     assert "Assert-ObjectPresent $oldObject" in script
     assert "Assert-ObjectRemoved $oldObject" in script
-    assert "Close-ArxHandle $right -Reason \"stage3e-lifetime-final-close\"" in script
+    assert "-RetryPath $lifetimePath" in script
+    assert (
+        "Close-ArxHandle $right -Reason \"stage3e-lifetime-final-close\""
+        in script
+    )
+    content_assertion = 'Assert-Equal (Read-ArxFile $lifetimePath) "after"'
+    assert script.index(content_assertion) < script.index(
+        "Assert-ObjectRemoved $oldObject"
+    )
 
 
 def test_harness_has_stage3e_scope_and_completion_marker():

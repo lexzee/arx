@@ -94,9 +94,10 @@ milestone 3D.
 - The callback-level tests cover peer namespaces, disjoint and overlapping
   writes, and serialized metadata transactions. `tests/manual_stage3e.ps1`
   adds Windows checks for concurrent positioned writes, stale flush ordering,
-  and retired-object lifetime. The manual harness runs against one mounted
-  vault; it does not treat two separate CLI mount processes as shared-state
-  peers. These checks do not replace Stage 3F Windows/WinFsp validation.
+  retired-object lifetime, and pending-delete retries. The manual harness runs
+  against one mounted vault; it does not treat two separate CLI mount processes
+  as shared-state peers. These checks do not replace Stage 3F Windows/WinFsp
+  validation.
 
 ## Supported operations
 
@@ -177,9 +178,10 @@ milestone 3D.
    The Stage 3D harness covers create/open with `FILE_FLAG_DELETE_ON_CLOSE`,
    delete cancellation, rename-before-close, empty-directory deletion, and
    final-handle object reclamation. The Stage 3E harness covers concurrent
-   disjoint writes, overlapping writes with stale flush ordering, and retired
-   object retention until the final handle closes. These driver checks are run
-   in Stage 3F.
+   disjoint writes, overlapping writes with stale flush ordering, retired
+   object retention until the final handle closes, and subsequent cleanup
+   retries for Windows delete-pending objects. These driver checks are run in
+   Stage 3F.
 6. Unmount and remount; confirm rename/delete results and logical identities
    persist. Use the extended-API harness for open-handle cases: legacy
    `MoveFile`/`File.Delete` calls can be rejected by Windows even when the

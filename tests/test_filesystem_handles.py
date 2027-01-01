@@ -274,6 +274,43 @@ def test_flush_retires_old_generation_without_breaking_other_handles(tmp_path):
     assert not object_path.exists()
 
 
+def test_retired_object_is_retried_on_a_later_close(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    ops, vault, _key = make_operations(tmp_path)
+    first = create_file(ops, "retry.txt", b"one")
+    second = ops.open("\\retry.txt", 0, ACCESS)
+    old_object = first.node.object_id
+    object_path = vault.objects_path / old_object
+
+    ops.overwrite(first, 0, False, 0)
+    ops.write(first, b"two", 0, False, False)
+    ops.flush(first)
+    ops.close(first)
+    assert object_path.exists()
+
+    original_unlink = Path.unlink
+    fail_deletion = True
+
+    def fail_transiently(path, *args, **kwargs):
+        if path == object_path and fail_deletion:
+            raise PermissionError(32, "The process cannot access the file")
+        return original_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_transiently)
+    ops.close(second)
+    assert object_path.exists()
+    assert old_object in ops._pending_object_deletions
+
+    # A later handle close retries pending deletions after the transient
+    # Windows-style failure has cleared.
+    fail_deletion = False
+    reopened = ops.open("\\retry.txt", 0, ACCESS)
+    ops.close(reopened)
+    assert not object_path.exists()
+    assert old_object not in ops._pending_object_deletions
+
+
 def test_single_creation_handle_releases_replaced_generation_on_close(tmp_path):
     ops, vault, _key = make_operations(tmp_path)
     context = ops.create(
