@@ -71,6 +71,11 @@ class VaultNode:
     identity: str | None = None
     attached: bool = True
     parent: VaultNode | None = field(default=None, repr=False, compare=False)
+    # Deletion is a property of the logical node, not of a pathname.  This
+    # keeps a delete request attached to the right entry across renames and
+    # prevents a stale handle from marking a replacement at the same path.
+    delete_requested: bool = False
+    delete_cancelled: bool = False
 
     def __post_init__(self):
         if self.identity is None:
@@ -113,6 +118,12 @@ class OpenContext:
     registered: bool = False
     registered_object_id: str | None = None
     write_state: FileWriteState | None = None
+    # ``delete_on_close`` comes from FILE_DELETE_ON_CLOSE.  The node-level
+    # request is shared by handles; cleanup_received lets the last local
+    # cleanup finish a request when WinFsp does not set FspCleanupDelete.
+    delete_on_close: bool = False
+    delete_requested: bool = False
+    cleanup_received: bool = False
 
     _buffer: bytearray | None = None
     _dirty: bool = False
@@ -190,6 +201,8 @@ def _remap_windows_path(
 _POSIX_UNLINK_RENAME_FLAG = 0x20000000
 _VOLUME_PARAMS_FLAGS_OFFSET = 36
 _MINIMUM_POSIX_WINFSP_VERSION = 0x0001000A  # WinFsp 1.10 (2022)
+_FILE_DELETE_ON_CLOSE = 0x00001000
+_FSP_CLEANUP_DELETE = 0x01
 
 
 def _check_posix_winfsp_support() -> None:
@@ -315,6 +328,10 @@ class ARXOperations(BaseFileSystemOperations):
             str(self._root).casefold(): self._root
         }
         self._open_handles: dict[str, int] = {}
+        # Unlike _open_handles, this includes directory contexts and contexts
+        # whose file has no encrypted object.  Delete-on-close must account for
+        # every handle, not only encrypted-file references.
+        self._open_contexts: list[OpenContext] = []
         self._file_write_states: dict[str, FileWriteState] = {}
         self._pending_object_deletions: set[str] = set()
         self._trace_next_open_id = 0
@@ -605,6 +622,14 @@ class ARXOperations(BaseFileSystemOperations):
                 self._trace_next_open_id += 1
                 context._arx_trace_open_id = self._trace_next_open_id
 
+            if all(item is not context for item in self._open_contexts):
+                self._open_contexts.append(context)
+
+            if context.delete_on_close:
+                context.delete_requested = True
+                node.delete_requested = True
+                node.delete_cancelled = False
+
             if node.is_directory or not node.object_id:
                 return
 
@@ -636,6 +661,9 @@ class ARXOperations(BaseFileSystemOperations):
                 return
 
             context.closed = True
+            self._open_contexts = [
+                item for item in self._open_contexts if item is not context
+            ]
             state = context.write_state
 
             if state is not None:
@@ -666,6 +694,22 @@ class ARXOperations(BaseFileSystemOperations):
             # was its last reference.  Retry pending deletions now that the
             # reference count has changed.
             self._retry_pending_deletions(self)
+
+    def _contexts_for_node(self, node: VaultNode) -> list[OpenContext]:
+        return [
+            context for context in self._open_contexts
+            if context.node is node
+            or context.node.identity == node.identity
+        ]
+
+    def _all_contexts_cleaned_up(self, node: VaultNode) -> bool:
+        # Closed contexts have already been removed by _unregister_handle.
+        # Treat an unexpectedly closed entry as cleaned up as well, so a close
+        # fallback cannot leave a delete request stuck forever.
+        return all(
+            context.cleanup_received or context.closed
+            for context in self._contexts_for_node(node)
+        )
 
     @classmethod
     def _retry_pending_deletions(cls, source) -> None:
@@ -1030,6 +1074,72 @@ class ARXOperations(BaseFileSystemOperations):
 
         self._delete_object_if_unreferenced(object_id)
 
+    def _subtree_nodes(self, node: VaultNode) -> list[tuple[PureWindowsPath, VaultNode]]:
+        """Return nodes belonging to *node* by identity, never just by path."""
+        removed = []
+        for path, candidate in list(self._nodes.items()):
+            ancestor = candidate
+            while ancestor is not None:
+                if ancestor.identity == node.identity:
+                    removed.append((path, candidate))
+                    break
+                ancestor = ancestor.parent
+        return removed
+
+    def _validate_delete(self, node: VaultNode) -> None:
+        if node.path == self._root:
+            raise NTStatusAccessDenied()
+        if node.is_directory and any(
+            candidate is not node
+            for _path, candidate in self._subtree_nodes(node)
+        ):
+            raise NTStatusDirectoryNotEmpty()
+
+    def _delete_node(self, node: VaultNode) -> None:
+        """Remove an attached logical node and retain its objects for handles."""
+        if not self._is_attached(node):
+            return
+        self._validate_delete(node)
+
+        relative_name = node.path.relative_to(self._root).as_posix()
+        try:
+            displaced_id = self.vault.delete_path(
+                relative_name,
+                self._data_key,
+                allow_implicit_directory=node.is_directory,
+            )
+        except VaultError as exc:
+            if "not empty" in str(exc).lower():
+                raise NTStatusDirectoryNotEmpty() from exc
+            raise NTStatusAccessDenied() from exc
+
+        # Parent links, rather than a pathname prefix, identify the old
+        # subtree.  A replacement directory at the same pathname has a new
+        # identity and its children must not be detached with the old node.
+        removed = self._subtree_nodes(node)
+        if not any(candidate is node for _path, candidate in removed):
+            removed.append((node.path, node))
+        for path, candidate in removed:
+            self._detach_node(candidate)
+            folded = str(path).casefold()
+            mapped_path = self._folded_paths.get(folded)
+            mapped_node = (
+                self._nodes.get(mapped_path) if mapped_path is not None else None
+            )
+            if self._nodes.get(path) is candidate:
+                self._nodes.pop(path, None)
+            if mapped_node is candidate:
+                self._folded_paths.pop(folded, None)
+
+        state = self._file_write_states.get(node.identity)
+        if displaced_id:
+            # _detach_node normally already retired this ID.  Keep this
+            # fallback for metadata/index mismatches without unlinking early.
+            self._retire_object(displaced_id, state)
+        self._refresh_parent_links()
+        for context in self._contexts_for_node(node):
+            context.delete_processed = True
+
     def _detach_node(self, node: VaultNode) -> None:
         """Detach a replaced/deleted node without invalidating its handles."""
         node.attached = False
@@ -1116,6 +1226,15 @@ class ARXOperations(BaseFileSystemOperations):
             # for children of a renamed directory.  Replacement removes the
             # old node from the namespace instead of mutating that shared node.
             node = self._nodes[actual_path]
+            delete_on_close = bool(create_options & _FILE_DELETE_ON_CLOSE)
+
+            # A delete-pending node must not be resurrected by a new open.
+            # Existing handles retain their detached node after deletion and
+            # remain readable, but path-based opens go through this check.
+            if node.delete_requested:
+                raise NTStatusAccessDenied()
+            if delete_on_close and path == self._root:
+                raise NTStatusAccessDenied()
 
             if not node.is_directory:
                 if node.attributes & int(
@@ -1130,6 +1249,7 @@ class ARXOperations(BaseFileSystemOperations):
             context = OpenContext(
                 node=node,
                 granted_access=int(granted_access),
+                delete_on_close=delete_on_close,
                 write_state=state,
             )
 
@@ -1138,7 +1258,30 @@ class ARXOperations(BaseFileSystemOperations):
 
 
     def close(self, file_context):
-        self._unregister_handle(file_context)
+        with self._lock:
+            if file_context.closed:
+                return None
+
+            node = file_context.node
+            # WinFsp normally sends Cleanup before Close.  Keep a close
+            # fallback for callback-level users and for drivers that coalesce
+            # the two notifications; never flush an ordinary close here.
+            file_context.cleanup_received = True
+            self._unregister_handle(file_context)
+
+            # A delete-on-close request can arrive without FspCleanupDelete
+            # when another file node shares the Windows name record.  Once
+            # every local handle has cleaned up (or closed), finish it.  The
+            # node identity check prevents this from touching a replacement.
+            if (
+                node.delete_requested
+                and self._is_attached(node)
+                and self._all_contexts_cleaned_up(node)
+            ):
+                self._delete_node(node)
+
+            self._retry_pending_deletions(self)
+        return None
 
     def get_file_info(self, file_context):
         info = self._file_info(file_context.node)
@@ -1364,6 +1507,7 @@ class ARXOperations(BaseFileSystemOperations):
             is_directory = bool(
                 create_options & CREATE_FILE_CREATE_OPTIONS.FILE_DIRECTORY_FILE
             )
+            delete_on_close = bool(create_options & _FILE_DELETE_ON_CLOSE)
             try:
                 if is_directory:
                     self.vault.create_directory(relative_name, self._data_key)
@@ -1374,6 +1518,7 @@ class ARXOperations(BaseFileSystemOperations):
                     context = OpenContext(
                         node=node,
                         granted_access=int(granted_access),
+                        delete_on_close=delete_on_close,
                     )
                 else:
                     object_id = self.vault.create_file(relative_name, self._data_key)
@@ -1394,6 +1539,7 @@ class ARXOperations(BaseFileSystemOperations):
                     context = OpenContext(
                         node=node,
                         granted_access=int(granted_access),
+                        delete_on_close=delete_on_close,
                         write_state=state,
                     )
             except VaultError as exc:
@@ -1519,60 +1665,49 @@ class ARXOperations(BaseFileSystemOperations):
         # Cleanup is not Close: Windows may still issue operations on this
         # context afterwards.  Only close() releases the object reference.
         with self._lock:
-            node = file_context.node
-            attached = self._is_attached(node)
-            if attached:
-                self.flush(file_context)
-
-            if not (flags & 0x01) or file_context.delete_processed:
+            if file_context.closed:
                 return None
+
+            node = file_context.node
+            file_context.cleanup_received = True
+            attached = self._is_attached(node)
+            delete_flag = bool(flags & _FSP_CLEANUP_DELETE)
 
             # If another handle already replaced or deleted this logical node,
             # its old pathname may now name a different file.  Never perform a
             # pathname-based delete through this stale handle.
             if not attached:
-                file_context.delete_processed = True
+                if delete_flag or file_context.delete_on_close:
+                    file_context.delete_requested = True
+                    file_context.delete_processed = True
                 return None
-            if node.path == self._root:
-                raise NTStatusAccessDenied()
 
-            relative_name = node.path.relative_to(self._root).as_posix()
-            try:
-                displaced_id = self.vault.delete_path(
-                    relative_name,
-                    self._data_key,
-                    allow_implicit_directory=node.is_directory,
-                )
-            except VaultError as exc:
-                if "not empty" in str(exc).lower():
-                    raise NTStatusDirectoryNotEmpty() from exc
-                raise NTStatusAccessDenied() from exc
+            # Preserve Stage 3C's read-after-delete behavior: flush attached
+            # modifications before retiring the old generation.  A detached
+            # handle never reaches this flush and therefore cannot write through
+            # a replacement at the old pathname.
+            self.flush(file_context)
 
-            # Remove only nodes belonging to this logical directory subtree.
-            # Other handles share these nodes, so detaching them preserves the
-            # old object and path snapshot without touching a replacement.
-            node_key = str(node.path).casefold()
-            prefix = node_key + "\\"
-            removed = [
-                (path, candidate)
-                for path, candidate in list(self._nodes.items())
-                if (
-                    candidate.identity == node.identity
-                    and str(path).casefold() == node_key
-                ) or (
-                    node.is_directory
-                    and str(path).casefold().startswith(prefix)
-                )
-            ]
-            for path, candidate in removed:
-                self._detach_node(candidate)
-                self._nodes.pop(path, None)
-                self._folded_paths.pop(str(path).casefold(), None)
+            if delete_flag:
+                # SetDelete(false) is a real cancellation request.  Cleanup
+                # Delete is only a new request when no cancellation is pending.
+                if node.delete_cancelled and not node.delete_requested:
+                    file_context.delete_processed = True
+                    return None
+                self._validate_delete(node)
+                node.delete_requested = True
+                node.delete_cancelled = False
+                file_context.delete_requested = True
 
-            if displaced_id:
-                state = self._file_write_states.get(node.identity)
-                self._retire_object(displaced_id, state)
-            file_context.delete_processed = True
+            # POSIX CleanupDelete removes the visible name immediately.  If
+            # WinFsp instead coalesces the notification, a node-level request
+            # (SetDelete or FILE_DELETE_ON_CLOSE) finishes at the last local
+            # cleanup.  Both paths retain objects until the final Close.
+            if node.delete_requested and (
+                delete_flag or self._all_contexts_cleaned_up(node)
+            ):
+                self._delete_node(node)
+                file_context.delete_processed = True
         return None
 
     def rename(self, file_context, file_name, new_file_name, replace_if_exists):
@@ -1737,20 +1872,38 @@ class ARXOperations(BaseFileSystemOperations):
     def set_security(self, *args, **kwargs):
         raise NTStatusMediaWriteProtected()
 
+    def set_delete(self, file_context, file_name, delete_file):
+        """Set or clear the delete request for this logical node.
+
+        Overriding SetDelete is important: winfspy then uses SetDelete instead
+        of falling back to CanDelete, allowing a request to be cancelled before
+        Cleanup.  A detached context is deliberately a no-op for the live
+        namespace; its old pathname may belong to a replacement.
+        """
+        with self._lock:
+            if file_context.closed:
+                raise NTStatusAccessDenied()
+            node = file_context.node
+            delete_file = bool(delete_file)
+
+            if not self._is_attached(node):
+                file_context.delete_requested = delete_file
+                if delete_file:
+                    file_context.delete_processed = True
+                return None
+
+            if delete_file:
+                self._validate_delete(node)
+
+            node.delete_requested = delete_file
+            node.delete_cancelled = not delete_file
+            file_context.delete_requested = delete_file
+            return None
+
     def can_delete(self, file_context, file_name):
         with self._lock:
             self._require_attached(file_context)
-            node = file_context.node
-            if node.path == self._root:
-                raise NTStatusAccessDenied()
-            if node.is_directory:
-                prefix = str(node.path).casefold() + "\\"
-                if any(
-                    str(path).casefold().startswith(prefix)
-                    for path in self._nodes
-                    if path != node.path
-                ):
-                    raise NTStatusDirectoryNotEmpty()
+            self._validate_delete(file_context.node)
             return None
 
 
@@ -1880,7 +2033,9 @@ def _trace_winfsp_callbacks(operations):
     formatter.maxstring = 160
     formatter.maxlist = 8
     formatter.maxdict = 8
-    detailed_names = {"rename", "write", "read", "flush", "cleanup", "close"}
+    detailed_names = {
+        "rename", "write", "read", "flush", "set_delete", "cleanup", "close"
+    }
 
     def callback_state(args):
         if not args:
@@ -1911,6 +2066,10 @@ def _trace_winfsp_callbacks(operations):
                     f" path={node.path} node_object={node.object_id}"
                     f" identity={node.identity}"
                     f" attached={operations._is_attached(node)}"
+                    f" delete_requested={node.delete_requested}"
+                    f" delete_cancelled={node.delete_cancelled}"
+                    f" delete_on_close={context.delete_on_close}"
+                    f" cleanup_received={context.cleanup_received}"
                     f" registered_id={context.registered_object_id}"
                     f" closed={context.closed}"
                     f" state_id=0x{state_id:x}"

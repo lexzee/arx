@@ -1,7 +1,8 @@
-# Lexzee Vault writable-mount milestone 3C
+# Lexzee Vault writable-mount milestone 3D
 
-This build adds stable open-handle identity on top of the writable rename and
-delete support from milestone 2.
+This build adds stable open-handle identity, replacement handling, and a
+delete-on-close lifecycle on top of the writable rename and delete support
+from milestone 2.
 
 ## Rename, replacement, and handle identity
 
@@ -46,12 +47,36 @@ delete support from milestone 2.
 - Metadata writes continue to use the authenticated temporary-file + atomic
   replacement path. No plaintext staging files are created.
 
+## Delete-on-close lifecycle (Stage 3D)
+
+- `SetDelete(true)` and `SetDelete(false)` are handled by WinFsp instead of
+  relying only on the `CanDelete` fallback. Delete requests belong to the
+  logical node, so they follow renames and cannot mark a replacement that
+  later occupies the same pathname.
+- `FILE_DELETE_ON_CLOSE` is honored for both new and existing files and for
+  empty directories. A request without `FspCleanupDelete` is completed after
+  the last local cleanup, with `Close` providing a fallback when notifications
+  are coalesced. Existing handles can still read the retired encrypted object
+  until their own final close.
+- An explicit POSIX `FspCleanupDelete` retains the Stage 3C behavior: the
+  visible name is detached at Cleanup while other handles keep the old node
+  readable. Object unlinking still waits for the final handle and peer
+  references.
+- `SetDelete(false)` cancels a pending request before Cleanup. A delete-pending
+  pathname cannot be reopened or recreated until the old node is detached.
+  Cleanup and Close on an already detached handle are safe no-ops for the live
+  namespace.
+- Delete validation rejects the vault root and non-empty directories. Stage
+  3D adds callback-level regression coverage; actual WinFsp driver callback
+  ordering remains subject to the Stage 3F Windows compatibility tests.
+
 ## Supported operations
 
 - Rename files and directories, including case-only renames and full subtrees.
 - Replace an existing file when WinFsp requests replacement, or replace an
   existing empty directory with another empty directory.
-- Delete files and empty directories; non-empty directory deletion is rejected.
+- Delete files and empty directories, including `FILE_DELETE_ON_CLOSE`;
+  non-empty directory deletion is rejected.
 - Delete or rename an empty directory that exists only as an implicit parent in
   older vault metadata.
 - Keep old encrypted objects available to already-open handles after unlink or
@@ -108,9 +133,10 @@ delete support from milestone 2.
 3. On Windows, install WinFsp 2022 (1.10) or newer (including its developer
    files) before running `pip install -e .` if needed. The `winfspy` and
    `pywin32` dependencies are Windows-only.
-4. Run `python -m pytest -q` for the metadata, crypto/path, and callback-level
-   handle-lifetime tests.
-5. On Windows, run the extended-API manual harness against a disposable vault:
+4. Run `python -m pytest -q` for the metadata, crypto/path, handle-lifetime,
+   and delete-on-close callback tests.
+5. On Windows, run the extended-API Stage 3C regression harness against a
+   disposable vault (the Stage 3D driver-ordering checks are Stage 3F work):
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\tests\manual_stage3c.ps1 `
      -Mount "V:" -VaultObjects ".\Vault\objects"
