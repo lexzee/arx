@@ -1,0 +1,579 @@
+"""Callback-level tests for logical identity and open-handle lifetimes.
+
+WinFsp is a Windows integration dependency.  The small shim below lets the
+callback logic and the real encrypted vault implementation run on other
+platforms; it is not used as a substitute for a Windows integration test.
+"""
+from __future__ import annotations
+
+import importlib.util
+import sys
+import types
+
+import pytest
+
+
+if importlib.util.find_spec("winfspy") is None:
+    winfspy = types.ModuleType("winfspy")
+
+    class BaseFileSystemOperations:
+        pass
+
+    class WinFspError(Exception):
+        pass
+
+    for name in (
+        "NTStatusAccessDenied",
+        "NTStatusObjectNameNotFound",
+        "NTStatusNotADirectory",
+        "NTStatusDirectoryNotEmpty",
+        "NTStatusMediaWriteProtected",
+        "NTStatusObjectNameCollision",
+    ):
+        setattr(winfspy, name, type(name, (WinFspError,), {}))
+
+    winfspy.BaseFileSystemOperations = BaseFileSystemOperations
+    winfspy.FILE_ATTRIBUTE = types.SimpleNamespace(
+        FILE_ATTRIBUTE_DIRECTORY=0x10,
+        FILE_ATTRIBUTE_ARCHIVE=0x20,
+        FILE_ATTRIBUTE_READONLY=0x1,
+        FILE_ATTRIBUTE_NORMAL=0x80,
+        INVALID_FILE_ATTRIBUTES=-1,
+    )
+    winfspy.CREATE_FILE_CREATE_OPTIONS = types.SimpleNamespace(
+        FILE_DIRECTORY_FILE=0x1
+    )
+    sys.modules["winfspy"] = winfspy
+    sys.modules["winfspy.plumbing"] = types.ModuleType("winfspy.plumbing")
+
+    security = types.ModuleType("winfspy.plumbing.security_descriptor")
+
+    class SecurityDescriptor:
+        handle = 1
+        size = 1
+
+        @classmethod
+        def from_string(cls, _value):
+            return cls()
+
+    security.SecurityDescriptor = SecurityDescriptor
+    sys.modules[security.__name__] = security
+
+    win32_filetime = types.ModuleType("winfspy.plumbing.win32_filetime")
+    win32_filetime.filetime_now = lambda: 1
+    sys.modules[win32_filetime.__name__] = win32_filetime
+
+
+from app.crypto import encrypt_metadata, generate_data_key
+from app.filesystem import ARXOperations, NTStatusObjectNameNotFound
+from app.vault import Vault
+
+
+ACCESS = 0xC0000000  # GENERIC_READ | GENERIC_WRITE
+ARCHIVE = 0x20
+
+
+def make_operations(tmp_path):
+    vault_path = tmp_path / "vault"
+    objects = vault_path / "objects"
+    objects.mkdir(parents=True)
+    vault_id = "0" * 32
+    (vault_path / "vault.id").write_text(vault_id, encoding="utf-8")
+    vault = Vault(vault_path)
+    data_key = generate_data_key()
+    (vault_path / "metadata.enc").write_bytes(
+        encrypt_metadata(
+            {"format": 1, "objects": {}, "directories": []},
+            data_key,
+            vault_id,
+        )
+    )
+    return ARXOperations(vault, data_key), vault, data_key
+
+
+def create_file(ops, name, contents):
+    context = ops.create(
+        "\\" + name,
+        0,
+        ACCESS,
+        ARCHIVE,
+        None,
+        0,
+    )
+    ops.write(context, contents, 0, False, False)
+    ops.flush(context)
+    return context
+
+
+def create_directory(ops, name):
+    return ops.create(
+        "\\" + name,
+        1,
+        ACCESS,
+        0x10,
+        None,
+        0,
+    )
+
+
+def read_all(ops, context):
+    return ops.read(context, 0, 1024 * 1024)
+
+
+def test_file_rename_keeps_handle_identity_and_allows_writes(tmp_path):
+    ops, _vault, _key = make_operations(tmp_path)
+    first = create_file(ops, "old.txt", b"before")
+    second = ops.open("\\old.txt", 0, ACCESS)
+    identity = first.node.identity
+    index = ops.get_file_info(first)["index_number"]
+
+    ops.rename(first, "\\old.txt", "\\new.txt", False)
+
+    assert first.node.path == second.node.path
+    assert str(first.node.path) == "\\new.txt"
+    assert first.node.identity == second.node.identity == identity
+    assert ops.get_file_info(second)["index_number"] == index
+    assert read_all(ops, second) == b"before"
+
+    ops.overwrite(second, 0, False, 0)
+    ops.write(second, b"after", 0, False, False)
+    ops.flush(second)
+    assert read_all(ops, ops.open("\\new.txt", 0, ACCESS)) == b"after"
+    with pytest.raises(NTStatusObjectNameNotFound):
+        ops.open("\\old.txt", 0, ACCESS)
+
+
+def test_directory_rename_rebinds_nested_file_handles(tmp_path):
+    ops, vault, data_key = make_operations(tmp_path)
+    docs = create_directory(ops, "docs")
+    create_directory(ops, "docs/sub")
+    original = create_file(ops, "docs/sub/file.txt", b"before")
+    nested = ops.open("\\docs\\sub\\file.txt", 0, ACCESS)
+    directory_handle = ops.open("\\docs\\sub", 0, ACCESS)
+    identity = original.node.identity
+
+    ops.rename(docs, "\\docs", "\\archive", False)
+
+    assert str(nested.node.path) == "\\archive\\sub\\file.txt"
+    assert str(directory_handle.node.path) == "\\archive\\sub"
+    assert read_all(ops, nested) == b"before"
+
+    ops.overwrite(nested, 0, False, 0)
+    ops.write(nested, b"after", 0, False, False)
+    ops.flush(nested)
+    assert read_all(ops, ops.open("\\archive\\sub\\file.txt", 0, ACCESS)) == b"after"
+
+    # Identities are persisted in file_info, so they survive a remount too.
+    remounted = ARXOperations(vault, data_key)
+    reopened = remounted.open("\\archive\\sub\\file.txt", 0, ACCESS)
+    assert reopened.node.identity == identity
+    assert read_all(remounted, reopened) == b"after"
+
+
+def test_detached_directory_handle_does_not_list_replacement(tmp_path):
+    ops, _vault, _key = make_operations(tmp_path)
+    source = create_directory(ops, "source")
+    create_directory(ops, "target")
+    old_target = ops.open("\\target", 0, ACCESS)
+
+    ops.rename(source, "\\source", "\\target", True)
+    new_target = ops.open("\\target", 0, ACCESS)
+    create_file(ops, "target/new.txt", b"new")
+
+    old_names = {
+        entry["file_name"] for entry in ops.read_directory(old_target, None)
+    }
+    new_names = {
+        entry["file_name"] for entry in ops.read_directory(new_target, None)
+    }
+    assert "new.txt" not in old_names
+    assert "new.txt" in new_names
+
+
+def test_replacement_preserves_old_handles_until_their_final_close(tmp_path):
+    ops, _vault, _key = make_operations(tmp_path)
+    source = create_file(ops, "source.txt", b"source")
+    destination = create_file(ops, "target.txt", b"destination")
+    old_destination = ops.open("\\target.txt", 0, ACCESS)
+    old_object = destination.node.object_id
+    old_identity = destination.node.identity
+    source_identity = source.node.identity
+
+    ops.rename(source, "\\source.txt", "\\target.txt", True)
+
+    assert not destination.node.attached
+    assert not old_destination.node.attached
+    assert destination.node.identity == old_identity
+    assert source.node.identity == source_identity
+    assert str(source.node.path) == "\\target.txt"
+    assert read_all(ops, destination) == b"destination"
+    assert read_all(ops, old_destination) == b"destination"
+    assert read_all(ops, source) == b"source"
+    assert read_all(ops, ops.open("\\target.txt", 0, ACCESS)) == b"source"
+    assert (tmp_path / "vault" / "objects" / old_object).exists()
+
+    # A delete requested on an old handle must not delete the replacement at
+    # the same pathname.
+    ops.cleanup(destination, "\\target.txt", 1)
+    assert read_all(ops, ops.open("\\target.txt", 0, ACCESS)) == b"source"
+
+    ops.close(destination)
+    assert (tmp_path / "vault" / "objects" / old_object).exists()
+    ops.close(old_destination)
+    assert not (tmp_path / "vault" / "objects" / old_object).exists()
+
+
+def test_delete_keeps_old_object_until_final_handle_close(tmp_path):
+    ops, _vault, _key = make_operations(tmp_path)
+    first = create_file(ops, "delete.txt", b"contents")
+    second = ops.open("\\delete.txt", 0, ACCESS)
+    object_id = first.node.object_id
+    object_path = tmp_path / "vault" / "objects" / object_id
+
+    ops.cleanup(first, "\\delete.txt", 1)
+
+    assert not first.node.attached
+    assert read_all(ops, first) == b"contents"
+    assert read_all(ops, second) == b"contents"
+    assert object_path.exists()
+
+    ops.close(first)
+    assert object_path.exists()
+    ops.close(second)
+    assert not object_path.exists()
+    with pytest.raises(NTStatusObjectNameNotFound):
+        ops.open("\\delete.txt", 0, ACCESS)
+
+
+def test_flush_retires_old_generation_without_breaking_other_handles(tmp_path):
+    ops, _vault, _key = make_operations(tmp_path)
+    first = create_file(ops, "flush.txt", b"one")
+    second = ops.open("\\flush.txt", 0, ACCESS)
+    old_object = first.node.object_id
+    object_path = tmp_path / "vault" / "objects" / old_object
+
+    ops.overwrite(first, 0, False, 0)
+    ops.write(first, b"two", 0, False, False)
+    ops.flush(first)
+
+    assert read_all(ops, second) == b"two"
+    assert object_path.exists()
+    ops.close(first)
+    assert object_path.exists()
+    ops.close(second)
+    assert not object_path.exists()
+
+
+def test_single_creation_handle_releases_replaced_generation_on_close(tmp_path):
+    ops, vault, _key = make_operations(tmp_path)
+    context = ops.create(
+        "\\source.txt", 0, ACCESS, ARCHIVE, None, 0
+    )
+    initial_object = context.node.object_id
+    ops.write(context, b"source", 0, False, False)
+    ops.flush(context)
+    written_object = context.node.object_id
+
+    ops.cleanup(context, "\\source.txt", 0)
+    ops.close(context)
+
+    remaining = {path.name for path in vault.objects_path.iterdir()}
+    assert initial_object not in remaining
+    assert written_object in remaining
+    assert not context.write_state.contexts
+    assert not ops._open_handles
+
+
+def test_debug_trace_reports_close_lifecycle(tmp_path, capsys):
+    from app.filesystem import _trace_winfsp_callbacks
+
+    ops, _vault, _key = make_operations(tmp_path)
+    _trace_winfsp_callbacks(ops)
+    context = ops.create(
+        "\\trace.txt", 0, ACCESS, ARCHIVE, None, 0
+    )
+    ops.write(context, b"contents", 0, False, False)
+    ops.flush(context)
+    ops.cleanup(context, "\\trace.txt", 1)
+    ops.close(context)
+
+    close_lines = [
+        line
+        for line in capsys.readouterr().err.splitlines()
+        if line.startswith("ARX:close ")
+    ]
+    assert len(close_lines) == 2
+    assert "closed=False" in close_lines[0]
+    assert "contexts=1" in close_lines[0]
+    assert "closed=True" in close_lines[1]
+    assert "registered_id=None" in close_lines[1]
+    assert "contexts=0" in close_lines[1]
+    assert "open_state=0" in close_lines[1]
+
+
+def test_debug_trace_reports_pending_object_unlink_error(
+    tmp_path, monkeypatch, capsys
+):
+    from pathlib import Path
+
+    from app.filesystem import _trace_winfsp_callbacks
+
+    ops, vault, _key = make_operations(tmp_path)
+    _trace_winfsp_callbacks(ops)
+    context = ops.create(
+        "\\source.txt", 0, ACCESS, ARCHIVE, None, 0
+    )
+    initial_object = context.node.object_id
+    ops.write(context, b"source", 0, False, False)
+    ops.flush(context)
+    object_path = vault.objects_path / initial_object
+    original_unlink = Path.unlink
+
+    def fail_initial_unlink(path, *args, **kwargs):
+        if path == object_path:
+            error = PermissionError(13, "Access is denied")
+            error.winerror = 32
+            raise error
+        return original_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_initial_unlink)
+    ops.cleanup(context, "\\source.txt", 0)
+    ops.close(context)
+
+    trace = capsys.readouterr().err
+    assert f"ARX:object-delete object={initial_object} reason=pending" in trace
+    assert (
+        f"ARX:object-delete object={initial_object} reason=unlink-error"
+        in trace
+    )
+    assert "winerror=32" in trace
+    assert object_path.exists()
+    assert initial_object in ops._pending_object_deletions
+
+
+def test_pending_object_is_retained_while_name_is_listed(
+    tmp_path, monkeypatch, capsys
+):
+    from pathlib import Path
+
+    from app.filesystem import _trace_winfsp_callbacks
+
+    ops, vault, _key = make_operations(tmp_path)
+    _trace_winfsp_callbacks(ops)
+    context = ops.create(
+        "\\source.txt", 0, ACCESS, ARCHIVE, None, 0
+    )
+    initial_object = context.node.object_id
+    ops.write(context, b"source", 0, False, False)
+    ops.flush(context)
+    object_path = vault.objects_path / initial_object
+
+    # Model DeleteFile succeeding while Windows keeps a delete-pending name
+    # visible until another handle closes.
+    monkeypatch.setattr(Path, "unlink", lambda *args, **kwargs: None)
+    ops.cleanup(context, "\\source.txt", 0)
+    ops.close(context)
+
+    trace = capsys.readouterr().err
+    assert object_path.exists()
+    assert initial_object in ops._pending_object_deletions
+    assert (
+        f"ARX:object-delete object={initial_object} reason=delete-pending"
+        in trace
+    )
+
+
+def test_debug_interop_trace_preserves_open_identity(tmp_path, monkeypatch, capsys):
+    from cffi import FFI
+
+    from app.filesystem import _trace_run_id, _trace_winfsp_callbacks
+
+    run_id = "0123456789abcdef0123456789abcdef"
+    assert _trace_run_id(f"\\__STAGE3C_{run_id.upper()}\\TARGET.TXT") == run_id
+
+    ops, _vault, _key = make_operations(tmp_path)
+    ffi = FFI()
+    monkeypatch.setattr(
+        sys.modules["winfspy.plumbing"], "ffi", ffi, raising=False
+    )
+    ops._opened_objs = {}
+
+    def ll_open(file_name, create_options, granted_access, p_context, _file_info):
+        context = ops.open(file_name, create_options, granted_access)
+        handle = ffi.new_handle(context)
+        p_context[0] = handle
+        ops._opened_objs[handle] = context
+        return 0
+
+    def ll_close(file_context):
+        ops.close(ffi.from_handle(file_context))
+        del ops._opened_objs[file_context]
+
+    ops.ll_open = ll_open
+    ops.ll_close = ll_close
+    _trace_winfsp_callbacks(ops)
+
+    context = create_file(ops, "trace.txt", b"contents")
+    ops.close(context)
+    p_context = [None]
+    assert ops.ll_open("\\trace.txt", 0, ACCESS, p_context, object()) == 0
+    open_id = ffi.from_handle(p_context[0])._arx_trace_open_id
+    assert open_id != "unknown"
+    assert ops.ll_close(p_context[0]) is None
+    assert not ops._opened_objs
+
+    trace = capsys.readouterr().err
+    assert f"ll_open return result=0 file_context=" in trace
+    assert f"open_id={open_id}" in trace
+    assert "ll_close return" in trace
+    assert "opened_objs=0" in trace
+
+
+def test_peer_close_retries_a_deferred_delete(tmp_path):
+    ops, vault, data_key = make_operations(tmp_path)
+    first = create_file(ops, "shared.txt", b"contents")
+    peer = ARXOperations(vault, data_key)
+    peer_handle = peer.open("\\shared.txt", 0, ACCESS)
+    object_path = tmp_path / "vault" / "objects" / first.node.object_id
+
+    ops.cleanup(first, "\\shared.txt", 1)
+    ops.close(first)
+    assert object_path.exists()
+    assert read_all(peer, peer_handle) == b"contents"
+
+    peer.close(peer_handle)
+    assert not object_path.exists()
+
+
+def test_mount_enables_posix_before_creating_filesystem(tmp_path, monkeypatch):
+    from app.filesystem import mount_vault
+
+    _ops, vault, data_key = make_operations(tmp_path)
+    events = []
+
+    class FakeFileSystem:
+        def __init__(self, _mountpoint, _operations, **_volume_params):
+            self._volume_params = object()
+            self._apply_volume_params()
+            self._create_file_system()
+
+        def _apply_volume_params(self):
+            events.append("volume-params")
+
+        def _create_file_system(self):
+            events.append("create")
+
+        def start(self):
+            events.append("start")
+
+    monkeypatch.setattr(
+        sys.modules["winfspy"], "FileSystem", FakeFileSystem, raising=False
+    )
+    monkeypatch.setattr(
+        "app.filesystem._check_posix_winfsp_support",
+        lambda: events.append("version"),
+    )
+    monkeypatch.setattr(
+        "app.filesystem._enable_posix_unlink_rename",
+        lambda _params: events.append("posix"),
+    )
+
+    mount_vault(vault, data_key, "V:")
+
+    assert events == ["volume-params", "version", "posix", "create", "start"]
+
+
+def test_posix_winfsp_version_check_rejects_old_driver(monkeypatch):
+    from app.filesystem import _check_posix_winfsp_support
+
+    class FakeFFI:
+        requested_types = []
+
+        @staticmethod
+        def new(_type):
+            FakeFFI.requested_types.append(_type)
+            return [0]
+
+    class FakeLib:
+        @staticmethod
+        def FspVersion(version):
+            version[0] = 0x00010009  # WinFsp 1.9
+            return 0
+
+    monkeypatch.setattr(
+        sys.modules["winfspy.plumbing"], "ffi", FakeFFI(), raising=False
+    )
+    monkeypatch.setattr(
+        sys.modules["winfspy.plumbing"], "lib", FakeLib(), raising=False
+    )
+    monkeypatch.setattr(
+        sys.modules["winfspy.plumbing"], "nt_success", lambda result: result == 0,
+        raising=False,
+    )
+
+    with pytest.raises(RuntimeError, match="1.9"):
+        _check_posix_winfsp_support()
+
+    assert FakeFFI.requested_types == ["PUINT32"]
+
+
+def test_posix_volume_flag_preserves_existing_flags(monkeypatch):
+    from cffi import FFI
+
+    from app.filesystem import (
+        _POSIX_UNLINK_RENAME_FLAG,
+        _enable_posix_unlink_rename,
+    )
+
+    ffi = FFI()
+    ffi.cdef(
+        """
+        typedef unsigned int UINT32;
+        typedef UINT32 *PUINT32;
+        typedef struct {
+            uint16_t Version;
+            uint16_t SectorSize;
+            uint16_t SectorsPerAllocationUnit;
+            uint16_t MaxComponentLength;
+            uint64_t VolumeCreationTime;
+            uint32_t VolumeSerialNumber;
+            uint32_t TransactTimeout;
+            uint32_t IrpTimeout;
+            uint32_t IrpCapacity;
+            uint32_t FileInfoTimeout;
+            uint32_t Flags;
+            uint32_t Tail;
+        } TestVolumeParams;
+        """
+    )
+    monkeypatch.setattr(
+        sys.modules["winfspy.plumbing"], "ffi", ffi, raising=False
+    )
+    params = ffi.new("TestVolumeParams *")
+    params.Flags = 0x12345678
+    params.Tail = 0xAABBCCDD
+
+    _enable_posix_unlink_rename(params)
+    _enable_posix_unlink_rename(params)
+
+    assert params.Flags == 0x12345678 | _POSIX_UNLINK_RENAME_FLAG
+    assert params.Tail == 0xAABBCCDD
+
+
+def test_peer_mount_does_not_collect_an_open_handles_object(tmp_path):
+    ops, vault, data_key = make_operations(tmp_path)
+    source = create_file(ops, "source.txt", b"source")
+    destination = create_file(ops, "target.txt", b"destination")
+    old_object = destination.node.object_id
+    object_path = tmp_path / "vault" / "objects" / old_object
+    ops.rename(source, "\\source.txt", "\\target.txt", True)
+
+    # A second adapter represents another mount of the same vault.  Its mount
+    # fallback must not collect the object retained by the first mount.
+    peer = ARXOperations(vault, data_key)
+    assert object_path.exists()
+    assert read_all(ops, destination) == b"destination"
+    assert read_all(peer, peer.open("\\target.txt", 0, ACCESS)) == b"source"
+
+    ops.close(destination)
+    assert not object_path.exists()

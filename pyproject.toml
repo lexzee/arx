@@ -11,8 +11,8 @@ dependencies = [
     "cryptography>=44.0",
     "argon2-cffi>=23.1",
     "platformdirs>=4.2",
-    "pywin32>=312",
-    "winfspy>=3.12"
+    "pywin32>=312; sys_platform == 'win32'",
+    "winfspy>=0.8.4; sys_platform == 'win32'"
 ]
 
 [project.scripts]
