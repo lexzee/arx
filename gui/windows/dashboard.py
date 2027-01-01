@@ -20,7 +20,7 @@ from gui.widgets.vault_card import VaultCard
 
 
 class DashboardPage(QWidget):
-    """Display registered vaults without authenticating or mounting them."""
+    """Display registered vaults and their unlock/mount status."""
 
     create_requested = Signal()
     unlock_requested = Signal()
@@ -67,9 +67,10 @@ class DashboardPage(QWidget):
             "VAULTS", "0", "Registered vaults"
         )
         summary.addWidget(vault_card)
-        filesystem_card, _ = self._summary_card(
+        filesystem_card, self.filesystem_value = self._summary_card(
             "FILESYSTEM", "WinFsp", "Not mounted"
         )
+        self.filesystem_note = filesystem_card.findChild(QLabel, "cardNote")
         summary.addWidget(filesystem_card)
         security_card, _ = self._summary_card(
             "SECURITY", "AES-256-GCM", "Storage protected"
@@ -185,19 +186,41 @@ class DashboardPage(QWidget):
         return card, value
 
     def set_entries(
-        self, entries, error: str | None = None, unlocked_paths=()
+        self,
+        entries,
+        error: str | None = None,
+        unlocked_paths=(),
+        mounted_paths=(),
+        mountpoints=None,
     ) -> None:
         """Refresh cards and summary values from current registry entries."""
         self.entries = list(entries)
         self.unlocked_paths = {
             vault_path_key(path) for path in unlocked_paths
         }
+        self.mounted_paths = {
+            vault_path_key(path) for path in mounted_paths
+        }
+        self.mountpoints = {
+            vault_path_key(path): mountpoint
+            for path, mountpoint in dict(mountpoints or {}).items()
+        }
         self.vault_count_value.setText(str(len(self.entries)))
+        self.filesystem_note.setText(
+            f"{len(self.mounted_paths)} mounted"
+            if self.mounted_paths
+            else "Not mounted"
+        )
         self.vault_list.clear()
         for entry in self.entries:
             item = QListWidgetItem()
+            key = vault_path_key(entry.path)
+            mounted = key in self.mounted_paths
             card = VaultCard(
-                entry, unlocked=vault_path_key(entry.path) in self.unlocked_paths
+                entry,
+                unlocked=key in self.unlocked_paths,
+                mounted=mounted,
+                mountpoint=self.mountpoints.get(key, ""),
             )
             card.remove_requested.connect(self.remove_requested.emit)
             card.unlock_requested.connect(self.unlock_path_requested.emit)

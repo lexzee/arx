@@ -22,6 +22,7 @@ class UnlockVaultPage(QWidget):
 
     unlocked = Signal(object)
     lock_requested = Signal(str)
+    mount_requested = Signal(str)
     authentication_failed = Signal()
 
     def __init__(
@@ -126,9 +127,19 @@ class UnlockVaultPage(QWidget):
         success_layout.addWidget(self.success_description)
         success_buttons = QHBoxLayout()
         success_buttons.setSpacing(12)
+        self.mount_button = QPushButton("Mount vault")
+        self.mount_button.setObjectName("primaryButton")
+        self.mount_button.clicked.connect(
+            lambda _checked=False: self.mount_requested.emit(
+                self._unlocked_path or ""
+            )
+        )
+        success_buttons.addWidget(self.mount_button)
         self.lock_button = QPushButton("Lock vault")
         self.lock_button.setObjectName("dangerButton")
-        self.lock_button.clicked.connect(lambda _checked=False: self.lock())
+        self.lock_button.clicked.connect(
+            lambda _checked=False: self._request_lock()
+        )
         success_buttons.addWidget(self.lock_button)
         self.view_dashboard_button = QPushButton("View Dashboard")
         self.view_dashboard_button.setObjectName("primaryButton")
@@ -220,8 +231,9 @@ class UnlockVaultPage(QWidget):
         self.success_panel.show()
         self.success_description.setText(
             f"{session.vault.path}\nThe data key is held only in memory. "
-            "Mounting is available in Stage 5."
+            "Mount the vault from Vault Manager."
         )
+        self.mount_button.setEnabled(self._unlocked_path is not None)
         self.view_dashboard_button.setVisible(callable(self.on_back))
 
     def select_vault(self, path) -> bool:
@@ -311,6 +323,16 @@ class UnlockVaultPage(QWidget):
         self._unlocked_paths.add(key)
         self._display_success(session)
         self.unlocked.emit(session)
+
+    def _request_lock(self) -> None:
+        """Ask the main window to unmount before clearing this session."""
+        if self.is_authenticating():
+            return
+        path = self._unlocked_path
+        if path:
+            self.lock_requested.emit(path)
+        else:
+            self.lock(notify=False)
 
     def lock(self, notify: bool = True) -> None:
         """Clear the current session key and optionally notify the main window."""

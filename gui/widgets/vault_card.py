@@ -18,7 +18,14 @@ class VaultCard(QWidget):
     unlock_requested = Signal(str)
     lock_requested = Signal(str)
 
-    def __init__(self, entry, parent=None, unlocked: bool = False):
+    def __init__(
+        self,
+        entry,
+        parent=None,
+        unlocked: bool = False,
+        mounted: bool = False,
+        mountpoint: str = "",
+    ):
         super().__init__(parent)
         self.setObjectName("vaultCard")
         self.setMinimumHeight(112)
@@ -36,17 +43,27 @@ class VaultCard(QWidget):
         path.setToolTip(str(entry.path))
         path.setWordWrap(True)
         details.addWidget(path)
-        detail = QLabel(
-            "Unlocked · Mounting comes in Stage 5" if unlocked else entry.detail
-        )
+        if mounted:
+            detail_text = f"Mounted at {mountpoint} · Unlocked"
+        elif unlocked:
+            detail_text = "Unlocked · Mount from Vault Manager"
+        else:
+            detail_text = entry.detail
+        detail = QLabel(detail_text)
         detail.setObjectName("vaultDetail")
         detail.setWordWrap(True)
         details.addWidget(detail)
         layout.addLayout(details, 1)
 
+        if mounted:
+            status_text = "Mounted"
+        elif unlocked:
+            status_text = "Unlocked"
+        else:
+            status_text = entry.status_label
         status = StatusIndicator(
-            "Unlocked" if unlocked else entry.status_label,
-            "ready" if unlocked else entry.status,
+            status_text,
+            "ready" if unlocked or mounted else entry.status,
         )
         layout.addWidget(status, 0, Qt.AlignmentFlag.AlignTop)
 
@@ -59,7 +76,11 @@ class VaultCard(QWidget):
 
         self.lock_button = QPushButton("Lock")
         self.lock_button.setObjectName("lockButton")
-        self.lock_button.setToolTip("Clear the in-memory key; vault files are kept")
+        self.lock_button.setToolTip(
+            "Unmount and clear the in-memory key; vault files are kept"
+            if mounted
+            else "Clear the in-memory key; vault files are kept"
+        )
         self.lock_button.clicked.connect(
             lambda _checked=False: self.lock_requested.emit(str(entry.path))
         )
@@ -75,7 +96,9 @@ class VaultCard(QWidget):
         )
         layout.addWidget(self.remove_button)
 
-        self.unlock_button.setText("View" if unlocked else "Unlock")
+        self.unlock_button.setText(
+            "Manage" if mounted else "View" if unlocked else "Unlock"
+        )
         self.unlock_button.setVisible(unlocked or entry.status == "ready")
         self.lock_button.setVisible(unlocked)
         self.remove_button.setVisible(not unlocked)

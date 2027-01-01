@@ -71,9 +71,32 @@ transaction locking while keeping mount-only state explicitly process-local.
   passwords and keys are never written to the registry or application settings.
 - Locking zeroizes the mutable key and releases the vault reference. Dashboard
   lock actions and deliberate window-close handling clear sessions; mounting is
-  intentionally deferred to GUI Stage 5.
+  implemented in GUI Stage 5 below.
 - Tests cover background authentication, engine error messages, password
   clearing, dashboard lock actions, and best-effort key zeroization.
+
+## GUI Stage 5 — Drive-letter Mounting
+
+- Replace the Vault Manager placeholder with a Windows-only drive-letter mount
+  page. It lists unlocked sessions, accepts a mount point such as `V:`, and
+  provides Mount and Unmount actions. The Unlock page links directly to this
+  page; dashboard cards show mounted status and mount counts.
+- `MountVaultWorker` and `UnmountVaultWorker` run the existing engine mount and
+  `FileSystem.stop()` operations in `QThread` workers, keeping native WinFsp
+  work off the UI thread. WinFsp is imported lazily, so non-Windows startup and
+  tests do not require the Windows integration libraries.
+- Mount records and drive assignments are held only in memory. Explicit
+  unmount leaves the vault unlocked; duplicate GUI drive assignments and
+  invalid drive-letter input are rejected. Failed mount startup makes a
+  best-effort attempt to release the native filesystem handle.
+- Locking a mounted vault and confirmed window shutdown request unmount first.
+  The mutable session key is zeroized only after the unmount completes. If
+  unmounting fails, the session and key remain intact and a close request is
+  cancelled rather than risking an active mount.
+- GUI tests use fake filesystem objects to cover background execution, drive
+  validation, mount/unmount status, unmount-before-lock, shutdown cancellation,
+  failed-unmount cleanup, and key zeroization. Actual drive-letter mounting and
+  native WinFsp shutdown still require validation on the Windows target.
 
 ## Rename, replacement, and handle identity
 

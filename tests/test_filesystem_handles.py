@@ -530,6 +530,46 @@ def test_mount_enables_posix_before_creating_filesystem(tmp_path, monkeypatch):
     assert events == ["volume-params", "version", "posix", "create", "start"]
 
 
+def test_mount_start_failure_stops_native_filesystem(tmp_path, monkeypatch):
+    from app.filesystem import mount_vault
+
+    _ops, vault, data_key = make_operations(tmp_path)
+    events = []
+
+    class FakeFileSystem:
+        def __init__(self, _mountpoint, _operations, **_volume_params):
+            self._volume_params = object()
+            self._apply_volume_params()
+            self._create_file_system()
+
+        def _apply_volume_params(self):
+            pass
+
+        def _create_file_system(self):
+            pass
+
+        def start(self):
+            events.append("start")
+            raise RuntimeError("start failed")
+
+        def stop(self):
+            events.append("stop")
+
+    monkeypatch.setattr(
+        sys.modules["winfspy"], "FileSystem", FakeFileSystem, raising=False
+    )
+    monkeypatch.setattr(
+        "app.filesystem._check_posix_winfsp_support", lambda: None
+    )
+    monkeypatch.setattr(
+        "app.filesystem._enable_posix_unlink_rename", lambda _params: None
+    )
+
+    with pytest.raises(RuntimeError, match="start failed"):
+        mount_vault(vault, data_key, "V:")
+    assert events == ["start", "stop"]
+
+
 def test_posix_winfsp_version_check_rejects_old_driver(monkeypatch):
     from app.filesystem import _check_posix_winfsp_support
 

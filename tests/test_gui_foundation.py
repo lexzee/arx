@@ -62,6 +62,18 @@ def wait_for_authentication(application, page) -> None:
     assert not page.is_authenticating(), "Authentication worker did not finish"
 
 
+def wait_for_mount_idle(application, window) -> None:
+    deadline = time.monotonic() + 5
+    while (
+        window._mount_workers or window._unmount_workers
+    ) and time.monotonic() < deadline:
+        application.processEvents()
+        time.sleep(0.01)
+    application.processEvents()
+    assert not window._mount_workers, "Mount worker did not finish"
+    assert not window._unmount_workers, "Unmount worker did not finish"
+
+
 def test_application_bootstrap_loads_dark_theme(application):
     app = create_application(["lexzee-vault-test"])
 
@@ -480,3 +492,292 @@ def test_close_prompts_to_lock_all_unlocked_vaults(
     finally:
         window.lock_all_vaults()
         close_window(window)
+
+
+def _enable_fake_mounting(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "gui.windows.main_window.mount_supported", lambda: True
+    )
+    monkeypatch.setattr(
+        "gui.windows.vault_manager.mount_supported", lambda: True
+    )
+    monkeypatch.setattr(
+        "gui.workers.mount_worker.mount_supported", lambda: True
+    )
+
+
+def _unlocked_window(application, tmp_path, monkeypatch, name="Mount Vault"):
+    vault = make_vault(tmp_path / name)
+    registry = VaultRegistry(tmp_path / "registry.json")
+    registry.add(vault)
+    window = MainWindow(registry=registry)
+    key = b"k" * 32
+    monkeypatch.setattr(
+        Vault, "authenticate", classmethod(lambda cls, password: key)
+    )
+    window.navigate_to("unlock")
+    page = window.unlock_vault_page
+    page.password_input.setText("mount-password")
+    page.unlock_button.click()
+    wait_for_authentication(application, page)
+    session = next(iter(window.unlocked_sessions.values()))
+    return window, vault, session, key
+
+
+class _FakeFileSystem:
+    def __init__(self):
+        self.stop_calls = 0
+        self.stopped = False
+        self.stop_gate = None
+        self.stop_error = None
+
+    def stop(self):
+        self.stop_calls += 1
+        if self.stop_gate is not None:
+            self.stop_gate.wait(5)
+        if self.stop_error is not None:
+            raise self.stop_error
+        self.stopped = True
+
+
+def _fake_mount(monkeypatch, filesystem, calls):
+    def fake_mount(vault, data_key, mountpoint):
+        calls.append((threading.get_ident(), data_key, mountpoint))
+        return filesystem
+
+    monkeypatch.setattr("gui.workers.mount_worker.mount_vault", fake_mount)
+
+
+def test_mount_and_unmount_use_background_worker_and_keep_session(
+    application, tmp_path, monkeypatch
+):
+    _enable_fake_mounting(monkeypatch)
+    window, vault, session, key = _unlocked_window(
+        application, tmp_path, monkeypatch
+    )
+    filesystem = _FakeFileSystem()
+    calls = []
+    _fake_mount(monkeypatch, filesystem, calls)
+    try:
+        window.navigate_to("manager")
+        page = window.vault_manager_page
+        page.mountpoint_input.setText("not-a-drive")
+        page.mount_button.click()
+        assert not window._mount_workers
+        assert "drive letter" in page.error_label.text()
+
+        page.mountpoint_input.setText("v:")
+        page.mount_button.click()
+        wait_for_mount_idle(application, window)
+        assert len(calls) == 1
+        thread_id, data_key, mountpoint = calls[0]
+        assert thread_id != threading.get_ident()
+        assert data_key == key
+        assert mountpoint == "V:"
+        assert len(window.mounted_vaults) == 1
+        assert not filesystem.stopped
+        assert bytes(session.data_key) == key
+        labels = [
+            label.text()
+            for label in window.dashboard.findChildren(QLabel)
+        ]
+        assert "Mounted" in labels
+        assert "1 mounted" in labels
+
+        page.unmount_button.click()
+        wait_for_mount_idle(application, window)
+        assert filesystem.stopped
+        assert not window.mounted_vaults
+        assert window.unlocked_sessions
+        assert bytes(session.data_key) == key
+    finally:
+        window.lock_all_vaults()
+        close_window(window)
+
+
+def test_lock_unmounts_before_zeroizing_key(
+    application, tmp_path, monkeypatch
+):
+    _enable_fake_mounting(monkeypatch)
+    window, vault, session, key = _unlocked_window(
+        application, tmp_path, monkeypatch, "Lock Mounted Vault"
+    )
+    filesystem = _FakeFileSystem()
+    calls = []
+    _fake_mount(monkeypatch, filesystem, calls)
+    stop_gate = threading.Event()
+    filesystem.stop_gate = stop_gate
+    try:
+        assert window._mount_vault(str(vault), "V:")
+        wait_for_mount_idle(application, window)
+        assert window._lock_vault(str(vault))
+        deadline = time.monotonic() + 5
+        while filesystem.stop_calls == 0 and time.monotonic() < deadline:
+            application.processEvents()
+            time.sleep(0.01)
+        assert filesystem.stop_calls == 1
+        # The key must remain available until stop() has completed.
+        assert bytes(session.data_key) == key
+        assert window.unlocked_sessions
+        stop_gate.set()
+        wait_for_mount_idle(application, window)
+        assert filesystem.stopped
+        assert not window.mounted_vaults
+        assert not window.unlocked_sessions
+        assert session.data_key is None
+    finally:
+        stop_gate.set()
+        window.lock_all_vaults()
+        close_window(window)
+
+
+def test_shutdown_cancel_preserves_mount_and_yes_unmounts_first(
+    application, tmp_path, monkeypatch
+):
+    _enable_fake_mounting(monkeypatch)
+    window, vault, session, key = _unlocked_window(
+        application, tmp_path, monkeypatch, "Shutdown Mounted Vault"
+    )
+    filesystem = _FakeFileSystem()
+    calls = []
+    _fake_mount(monkeypatch, filesystem, calls)
+    stop_gate = threading.Event()
+    filesystem.stop_gate = stop_gate
+    try:
+        assert window._mount_vault(str(vault), "V:")
+        wait_for_mount_idle(application, window)
+        mounted_key = session.data_key
+
+        monkeypatch.setattr(
+            QMessageBox,
+            "question",
+            lambda *args, **kwargs: QMessageBox.StandardButton.Cancel,
+        )
+        window.close()
+        application.processEvents()
+        assert not filesystem.stopped
+        assert window.mounted_vaults
+        assert bytes(mounted_key) == key
+
+        monkeypatch.setattr(
+            QMessageBox,
+            "question",
+            lambda *args, **kwargs: QMessageBox.StandardButton.Yes,
+        )
+        window.close()
+        deadline = time.monotonic() + 5
+        while filesystem.stop_calls == 0 and time.monotonic() < deadline:
+            application.processEvents()
+            time.sleep(0.01)
+        assert filesystem.stop_calls == 1
+        assert bytes(mounted_key) == key
+        stop_gate.set()
+        wait_for_mount_idle(application, window)
+        application.processEvents()
+        assert filesystem.stopped
+        assert not window.mounted_vaults
+        assert not window.unlocked_sessions
+        assert mounted_key == b"\0" * 32
+    finally:
+        stop_gate.set()
+        window.lock_all_vaults()
+        close_window(window)
+
+
+def test_unmount_failure_preserves_session_and_allows_retry(
+    application, tmp_path, monkeypatch
+):
+    _enable_fake_mounting(monkeypatch)
+    window, vault, session, key = _unlocked_window(
+        application, tmp_path, monkeypatch, "Failed Unmount Vault"
+    )
+    filesystem = _FakeFileSystem()
+    filesystem.stop_error = RuntimeError("stop failed")
+    calls = []
+    _fake_mount(monkeypatch, filesystem, calls)
+    try:
+        assert window._mount_vault(str(vault), "V:")
+        wait_for_mount_idle(application, window)
+        assert window._lock_vault(str(vault))
+        wait_for_mount_idle(application, window)
+        assert "stop failed" in window.vault_manager_page.error_label.text()
+        assert window.mounted_vaults
+        assert window.unlocked_sessions
+        assert bytes(session.data_key) == key
+
+        filesystem.stop_error = None
+        assert window._lock_vault(str(vault))
+        wait_for_mount_idle(application, window)
+        assert filesystem.stopped
+        assert not window.mounted_vaults
+        assert not window.unlocked_sessions
+        assert session.data_key is None
+    finally:
+        window.lock_all_vaults()
+        close_window(window)
+
+
+def test_multiple_mounts_have_independent_drive_assignments(
+    application, tmp_path, monkeypatch
+):
+    _enable_fake_mounting(monkeypatch)
+    window, first_vault, first_session, _key = _unlocked_window(
+        application, tmp_path, monkeypatch, "First Mount"
+    )
+    from gui.services.vault_registry import vault_path_key
+    from gui.services.vault_service import UnlockedVault
+
+    second_vault = make_vault(tmp_path / "Second Mount")
+    window.registry.add(second_vault)
+    second_session = UnlockedVault(Vault(second_vault), b"w" * 32)
+    second_key = second_session.data_key
+    window.unlocked_sessions[vault_path_key(second_vault)] = second_session
+    window._refresh_mount_state()
+    filesystems = []
+
+    def fake_mount(_vault, _data_key, _mountpoint):
+        filesystem = _FakeFileSystem()
+        filesystems.append(filesystem)
+        return filesystem
+
+    monkeypatch.setattr("gui.workers.mount_worker.mount_vault", fake_mount)
+    try:
+        assert window._mount_vault(str(first_vault), "V:")
+        wait_for_mount_idle(application, window)
+        assert not window._mount_vault(str(second_vault), "V:")
+        assert len(window.mounted_vaults) == 1
+        assert window._mount_vault(str(second_vault), "W:")
+        wait_for_mount_idle(application, window)
+        assert len(window.mounted_vaults) == 2
+        assert len(filesystems) == 2
+
+        assert window.lock_all_vaults()
+        wait_for_mount_idle(application, window)
+        assert all(filesystem.stopped for filesystem in filesystems)
+        assert not window.mounted_vaults
+        assert not window.unlocked_sessions
+        assert first_session.data_key is None
+        assert second_key == b"\0" * 32
+    finally:
+        window.lock_all_vaults()
+        wait_for_mount_idle(application, window)
+        close_window(window)
+
+
+def test_mount_worker_rejects_non_windows_without_loading_engine(
+    application, tmp_path, monkeypatch
+):
+    from gui.services.vault_service import UnlockedVault
+    from gui.workers.mount_worker import MountVaultWorker
+
+    vault = make_vault(tmp_path / "Unsupported Mount")
+    session = UnlockedVault(Vault(vault), b"k" * 32)
+    monkeypatch.setattr(
+        "gui.workers.mount_worker.mount_supported", lambda: False
+    )
+    worker = MountVaultWorker(session, "V:")
+    worker.run()
+    assert worker.error == "Mounting is only available on Windows."
+    assert worker.filesystem is None
+    assert bytes(session.data_key) == b"k" * 32
+    session.clear()

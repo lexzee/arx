@@ -19,6 +19,11 @@ from PySide6.QtWidgets import (
 )
 
 from gui.resources import resource_path
+from gui.services.mount_service import (
+    VaultMount,
+    mount_supported,
+    normalize_mountpoint,
+)
 from gui.services.vault_registry import (
     VaultRegistry,
     VaultRegistryError,
@@ -27,6 +32,8 @@ from gui.services.vault_registry import (
 from gui.windows.create_vault import CreateVaultPage
 from gui.windows.dashboard import DashboardPage
 from gui.windows.unlock_vault import UnlockVaultPage
+from gui.windows.vault_manager import VaultManagerPage
+from gui.workers.mount_worker import MountVaultWorker, UnmountVaultWorker
 
 
 class PlaceholderPage(QWidget):
@@ -91,6 +98,14 @@ class MainWindow(QMainWindow):
         except VaultRegistryError as exc:
             self.registry_error = str(exc)
         self.unlocked_sessions = {}
+        self.mounted_vaults = {}
+        # Public alias for callers that want to inspect active mount records.
+        self.mounts = self.mounted_vaults
+        self._mount_workers = {}
+        self._unmount_workers = {}
+        self._pending_locks = set()
+        self._lock_all_when_ready = False
+        self._close_when_ready = False
 
         central = QWidget()
         central.setObjectName("centralWidget")
@@ -214,36 +229,41 @@ class MainWindow(QMainWindow):
         )
         self.unlock_vault_page.unlocked.connect(self._on_vault_unlocked)
         self.unlock_vault_page.lock_requested.connect(self._lock_vault)
+        self.unlock_vault_page.mount_requested.connect(self._open_manager_page)
         self.unlock_vault_page.authentication_failed.connect(
             self.refresh_dashboard
         )
         self._add_page("unlock", self.unlock_vault_page)
 
-        destinations = (
-            (
-                "manager",
-                "Vault Manager",
-                "Mounting and additional vault management will be connected "
-                "in a later GUI stage.",
-            ),
-            (
-                "settings",
-                "Settings",
-                "Application preferences and security options will be added in "
-                "a later GUI stage.",
-            ),
+        self.vault_manager_page = VaultManagerPage(
+            sessions=self.unlocked_sessions,
+            mounts=self.mounted_vaults,
+            on_back=lambda: self.navigate_to("dashboard"),
         )
-        for key, title, description in destinations:
-            page = PlaceholderPage(
-                title, description, lambda: self.navigate_to("dashboard")
-            )
-            self._add_page(key, page)
+        self.manager_page = self.vault_manager_page
+        self.vault_manager_page.mount_requested.connect(self._mount_vault)
+        self.vault_manager_page.unmount_requested.connect(self._unmount_vault)
+        self._add_page("manager", self.vault_manager_page)
+
+        settings_page = PlaceholderPage(
+            "Settings",
+            "Application preferences and security options will be added in "
+            "a later GUI stage.",
+            lambda: self.navigate_to("dashboard"),
+        )
+        self._add_page("settings", settings_page)
 
     def _open_unlock_page(self, path: str = "") -> None:
         self.navigate_to("unlock")
         if path:
             self.unlock_vault_page.select_vault(path)
             self.unlock_vault_page.display_selected_vault()
+
+    def _open_manager_page(self, path: str = "") -> None:
+        self.navigate_to("manager")
+        if path:
+            self.vault_manager_page.select_vault(path)
+            self._refresh_manager()
 
     def _add_vault(self) -> None:
         selected = QFileDialog.getExistingDirectory(
@@ -292,6 +312,22 @@ class MainWindow(QMainWindow):
             self.registry_error = str(exc)
         self.refresh_dashboard()
 
+    def _manager_busy_paths(self):
+        return set(self._mount_workers) | set(self._unmount_workers)
+
+    def _refresh_manager(self) -> None:
+        page = getattr(self, "vault_manager_page", None)
+        if page is not None:
+            page.refresh_vaults(
+                self.unlocked_sessions,
+                self.mounted_vaults,
+                busy_paths=self._manager_busy_paths(),
+            )
+
+    def _refresh_mount_state(self) -> None:
+        self.refresh_dashboard()
+        self._refresh_manager()
+
     def refresh_dashboard(self) -> None:
         error = self.registry_error
         try:
@@ -300,7 +336,14 @@ class MainWindow(QMainWindow):
             entries = []
             error = str(exc)
         self.dashboard.set_entries(
-            entries, error, unlocked_paths=self.unlocked_sessions.keys()
+            entries,
+            error,
+            unlocked_paths=self.unlocked_sessions.keys(),
+            mounted_paths=self.mounted_vaults.keys(),
+            mountpoints={
+                key: mount.mountpoint
+                for key, mount in self.mounted_vaults.items()
+            },
         )
 
     def _on_vault_created(self, _path: str) -> None:
@@ -313,24 +356,250 @@ class MainWindow(QMainWindow):
         if existing is not None and existing is not session:
             existing.clear()
         self.unlocked_sessions[key] = session
-        self.refresh_dashboard()
+        self._refresh_mount_state()
 
-    def _lock_vault(self, path: str) -> None:
+    def _mount_vault(self, path: str, mountpoint: str) -> bool:
+        """Start a background mount for an unlocked vault."""
         key = vault_path_key(path)
+        session = self.unlocked_sessions.get(key)
+        if session is None or session.vault is None or session.data_key is None:
+            self.vault_manager_page.show_error(
+                "Unlock the vault before mounting it."
+            )
+            return False
+        if key in self._mount_workers or key in self._unmount_workers:
+            self.vault_manager_page.show_error(
+                "Wait for the current mount operation to finish."
+            )
+            return False
+        if key in self.mounted_vaults:
+            self.vault_manager_page.show_error("This vault is already mounted.")
+            return False
+        try:
+            mountpoint = normalize_mountpoint(mountpoint)
+        except ValueError as exc:
+            self.vault_manager_page.show_error(str(exc))
+            return False
+        if not mount_supported():
+            self.vault_manager_page.show_error(
+                "Mounting is only available on Windows."
+            )
+            return False
+        if any(
+            mount.mountpoint == mountpoint
+            for mount in self.mounted_vaults.values()
+        ):
+            self.vault_manager_page.show_error(
+                f"Drive {mountpoint} is already in use."
+            )
+            return False
+
+        worker = MountVaultWorker(session, mountpoint)
+        self._mount_workers[key] = worker
+        worker.finished.connect(
+            lambda key=key, worker=worker: self._mount_finished(key, worker)
+        )
+        self._refresh_mount_state()
+        worker.start()
+        return True
+
+    def _mount_finished(self, key: str, worker) -> None:
+        if self._mount_workers.get(key) is not worker:
+            return
+        self._mount_workers.pop(key, None)
+        filesystem = worker.filesystem
+        try:
+            if worker.error:
+                self.vault_manager_page.show_error(worker.error)
+            elif filesystem is None:
+                self.vault_manager_page.show_error(
+                    "Mounting did not return a filesystem."
+                )
+            else:
+                session = self.unlocked_sessions.get(key)
+                if (
+                    session is None
+                    or session.data_key is None
+                    or key in self.mounted_vaults
+                ):
+                    # The finally block stops a mount that completed after its
+                    # session or destination became invalid.
+                    self.vault_manager_page.show_error(
+                        "The vault or drive changed before mounting completed."
+                    )
+                else:
+                    self.mounted_vaults[key] = VaultMount(
+                        Path(worker.path), worker.mountpoint, filesystem
+                    )
+                    worker.filesystem = None
+                    self.vault_manager_page.clear_error()
+        finally:
+            if worker.filesystem is not None:
+                try:
+                    worker.filesystem.stop()
+                except Exception:
+                    pass
+                worker.filesystem = None
+            worker.deleteLater()
+            self._refresh_mount_state()
+            self._maybe_finish_lock_all()
+
+    def _unmount_vault(self, path: str, lock_after: bool = False) -> bool:
+        """Stop a mount, optionally clearing its session after it stops."""
+        key = vault_path_key(path)
+        if key in self._mount_workers:
+            if lock_after:
+                self.vault_manager_page.show_error(
+                    "Wait for mounting to finish before locking."
+                )
+            return False
+        if key in self._unmount_workers:
+            if lock_after:
+                self._pending_locks.add(key)
+                self._refresh_mount_state()
+            return True
+
+        mount = self.mounted_vaults.get(key)
+        if mount is None:
+            if lock_after:
+                self._clear_session(key)
+            return True
+        if lock_after:
+            self._pending_locks.add(key)
+        worker = UnmountVaultWorker(
+            mount.filesystem, mount.path, mount.mountpoint
+        )
+        self._unmount_workers[key] = worker
+        worker.finished.connect(
+            lambda key=key, worker=worker: self._unmount_finished(key, worker)
+        )
+        self._refresh_mount_state()
+        worker.start()
+        return True
+
+    def _unmount_finished(self, key: str, worker) -> None:
+        if self._unmount_workers.get(key) is not worker:
+            return
+        self._unmount_workers.pop(key, None)
+        mount = self.mounted_vaults.get(key)
+        try:
+            if worker.error:
+                # Preserve the mount record for recovery after a failed stop.
+                if mount is None and worker.filesystem is not None:
+                    self.mounted_vaults[key] = VaultMount(
+                        worker.path, worker.mountpoint, worker.filesystem
+                    )
+                    worker.filesystem = None
+                self.vault_manager_page.show_error(worker.error)
+                if self._lock_all_when_ready or self._close_when_ready:
+                    # Do not lock keys or close while a filesystem may still
+                    # be active.  The user can retry after addressing the error.
+                    self._lock_all_when_ready = False
+                    self._close_when_ready = False
+                    self._pending_locks.clear()
+                else:
+                    self._pending_locks.discard(key)
+            else:
+                self.mounted_vaults.pop(key, None)
+                worker.filesystem = None
+                if not (self._lock_all_when_ready or self._close_when_ready):
+                    if key in self._pending_locks:
+                        self._pending_locks.discard(key)
+                        self._clear_session(key)
+                self.vault_manager_page.clear_error()
+        finally:
+            worker.filesystem = None
+            worker.deleteLater()
+            self._refresh_mount_state()
+            self._maybe_finish_lock_all()
+
+    def _clear_session(self, key: str) -> bool:
         session = self.unlocked_sessions.pop(key, None)
+        path = session.path if session is not None and session.path else key
         if session is not None:
             session.clear()
         self.unlock_vault_page.clear_session_for_path(path)
         self.unlock_vault_page.sync_unlocked_paths(self.unlocked_sessions.keys())
-        self.refresh_dashboard()
+        self._pending_locks.discard(key)
+        self._refresh_mount_state()
+        return True
 
-    def lock_all_vaults(self) -> None:
+    def _clear_all_sessions(self) -> bool:
+        if self.unlock_vault_page.is_authenticating():
+            return False
         self.unlock_vault_page.lock(notify=False)
-        for session in self.unlocked_sessions.values():
+        for session in list(self.unlocked_sessions.values()):
             session.clear()
         self.unlocked_sessions.clear()
+        self._pending_locks.clear()
         self.unlock_vault_page.sync_unlocked_paths()
-        self.refresh_dashboard()
+        self._refresh_mount_state()
+        return True
+
+    def _maybe_finish_lock_all(self) -> None:
+        if not (self._lock_all_when_ready or self._close_when_ready):
+            return
+        if self._mount_workers or self._unmount_workers or self.mounted_vaults:
+            return
+        if self.unlock_vault_page.is_authenticating():
+            return
+        self._lock_all_when_ready = False
+        self._pending_locks.clear()
+        if not self._clear_all_sessions():
+            self._lock_all_when_ready = True
+            return
+        if self._close_when_ready:
+            self._close_when_ready = False
+            self.close()
+
+    def _lock_vault(self, path: str) -> bool:
+        if self.unlock_vault_page.is_authenticating():
+            self.vault_manager_page.show_error(
+                "Wait for authentication to finish before locking."
+            )
+            return False
+        key = vault_path_key(path)
+        if key in self._mount_workers:
+            self.vault_manager_page.show_error(
+                "Wait for mounting to finish before locking."
+            )
+            return False
+        if key in self._unmount_workers:
+            self._pending_locks.add(key)
+            self._refresh_mount_state()
+            return True
+        if key in self.mounted_vaults:
+            return self._unmount_vault(key, lock_after=True)
+        return self._clear_session(key)
+
+    def lock_all_vaults(self) -> bool:
+        """Unmount all mounts before clearing every in-memory session key."""
+        if self.unlock_vault_page.is_authenticating():
+            self.vault_manager_page.show_error(
+                "Wait for authentication to finish before locking."
+            )
+            return False
+        if self._mount_workers:
+            self.vault_manager_page.show_error(
+                "Wait for mounting to finish before locking."
+            )
+            return False
+        if self._lock_all_when_ready:
+            return True
+        if not self.mounted_vaults and not self._unmount_workers:
+            return self._clear_all_sessions()
+
+        self._lock_all_when_ready = True
+        self._pending_locks.update(self.mounted_vaults.keys())
+        self._pending_locks.update(self._unmount_workers.keys())
+        for key in list(self.mounted_vaults):
+            if not self._unmount_vault(key, lock_after=True):
+                self._lock_all_when_ready = False
+                self._pending_locks.clear()
+                return False
+        self._refresh_mount_state()
+        self._maybe_finish_lock_all()
+        return True
 
     def _add_page(self, key: str, page: QWidget) -> None:
         self._pages[key] = page
@@ -367,18 +636,59 @@ class MainWindow(QMainWindow):
             )
             event.ignore()
             return
-        if self.unlocked_sessions:
+        if self._mount_workers:
+            QMessageBox.information(
+                self,
+                "Mount in progress",
+                "Please wait for mounting to finish before closing.",
+            )
+            event.ignore()
+            return
+        if self._close_when_ready:
+            event.ignore()
+            return
+        if self._lock_all_when_ready:
+            # A lock-all operation is already unmounting filesystems.  Let it
+            # finish and close afterwards instead of starting duplicate stops.
+            self._close_when_ready = True
+            event.ignore()
+            return
+        if (
+            self.mounted_vaults
+            or self._unmount_workers
+            or self.unlocked_sessions
+        ):
+            if self.mounted_vaults:
+                title = "Unmount and close?"
+                message = (
+                    "Unmount all mounted vaults, lock unlocked vaults, and "
+                    "clear their in-memory keys, then close?"
+                )
+            else:
+                title = "Lock and close?"
+                message = (
+                    "Lock unlocked vaults and clear their in-memory keys, "
+                    "then close?"
+                )
             answer = QMessageBox.question(
                 self,
-                "Lock and close?",
-                "Lock unlocked vaults and clear their in-memory keys, then close?",
+                title,
+                message,
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
                 QMessageBox.StandardButton.Cancel,
             )
             if answer != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
-            self.lock_all_vaults()
+            self._close_when_ready = True
+            if not self.lock_all_vaults():
+                self._close_when_ready = False
+                event.ignore()
+                return
+            if self._lock_all_when_ready:
+                event.ignore()
+                return
+            self._close_when_ready = False
         super().closeEvent(event)
 
     def navigate_to(self, key: str) -> None:
@@ -389,6 +699,8 @@ class MainWindow(QMainWindow):
             self.unlock_vault_page.refresh_vaults(
                 self.registry.entries(), self.unlocked_sessions.keys()
             )
+        elif key == "manager":
+            self._refresh_manager()
         row = self._rows[key]
         if self.sidebar.currentRow() == row:
             self._show_page(key)

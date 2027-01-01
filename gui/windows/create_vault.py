@@ -271,7 +271,7 @@ class CreateVaultPage(QWidget):
         else:
             self.success_description.setText(
                 f"{vault.path}\nThe vault is registered. Unlock it from the "
-                "Dashboard; mounting is available in a later GUI stage."
+                "Dashboard, then mount it from Vault Manager."
             )
         self.view_dashboard_button.setVisible(callable(self.on_back))
         self.created.emit(str(vault.path))

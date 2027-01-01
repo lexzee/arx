@@ -2289,5 +2289,15 @@ def mount_vault(vault, data_key: bytes, mountpoint: str, debug: bool = False):
         file_system_name="ARX",
         debug=debug,
     )
-    fs.start()
+    try:
+        fs.start()
+    except Exception:
+        # FileSystem.start() marks the filesystem as started before asking
+        # WinFsp to mount it.  If mounting or dispatcher startup fails, stop()
+        # releases the native handle instead of leaking it in the GUI worker.
+        try:
+            fs.stop()
+        except Exception:
+            pass
+        raise
     return fs
