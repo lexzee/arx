@@ -1,9 +1,9 @@
-# Lexzee Vault writable-mount milestone 3E
+# Lexzee Vault writable-mount milestone 3F
 
-This build adds process-local concurrent-access coordination and consistent
-shared state for multiple mounts of the same vault, while preserving the stable
-open-handle identity, replacement handling, and delete-on-close lifecycle from
-milestone 3D.
+This build preserves the stable open-handle identity, replacement handling,
+delete-on-close lifecycle, and process-local concurrent-access coordination from
+milestones 3D and 3E. Stage 3F adds Windows/WinFsp compatibility validation for
+SetDelete, Cleanup, and Close ordering.
 
 ## Rename, replacement, and handle identity
 
@@ -69,8 +69,8 @@ milestone 3D.
   namespace.
 - Delete validation rejects the vault root and non-empty directories. Stage
   3D adds callback-level regression coverage and `tests/manual_stage3d.ps1`;
-  actual WinFsp driver callback ordering remains subject to the Stage 3F
-  Windows compatibility tests.
+  Stage 3F adds `tests/manual_stagef.ps1` for actual WinFsp SetDelete/Cleanup/
+  Close ordering validation.
 
 ## Concurrent access and consistency (Stage 3E)
 
@@ -96,8 +96,25 @@ milestone 3D.
   adds Windows checks for concurrent positioned writes, stale flush ordering,
   retired-object lifetime, and pending-delete retries. The manual harness runs
   against one mounted vault; it does not treat two separate CLI mount processes
-  as shared-state peers. These checks do not replace Stage 3F Windows/WinFsp
-  validation.
+  as shared-state peers. These checks do not replace the Stage 3F Windows/WinFsp
+  validation in `tests/manual_stagef.ps1`.
+
+## Windows compatibility validation (Stage 3F)
+
+- `tests/manual_stagef.ps1` exercises node-level `SetDelete` without
+  `FspCleanupDelete`, `SetDelete(false)` cancellation, explicit POSIX disposition
+  deletion, `FILE_FLAG_DELETE_ON_CLOSE` creation/open, and empty-directory
+  delete-on-close.
+- The harness also uses `FILE_DISPOSITION_ON_CLOSE` with POSIX semantics and a
+  handle opened with `FILE_FLAG_DELETE_ON_CLOSE` to exercise the Close fallback
+  when WinFsp coalesces Cleanup and Close notifications.
+- Object assertions use a persistent control-file read/close to retry pending
+  Windows delete-pending unlinks after asynchronous Dispose/Cleanup/Close
+  completion. Capture the mount with `--debug` when diagnosing callback order;
+  harness success does not replace review of the `ARX:cleanup`, `ARX:close`, and
+  `ARX:object-delete` traces.
+- This is a manual Windows compatibility test. It is not executed by the Linux
+  callback suite, and Stage 4 security hardening remains separate work.
 
 ## Supported operations
 
@@ -164,9 +181,9 @@ milestone 3D.
    files) before running `pip install -e .` if needed. The `winfspy` and
    `pywin32` dependencies are Windows-only.
 4. Run `python -m pytest -q` for the metadata, crypto/path, handle-lifetime,
-   delete-on-close, and Stage 3E concurrency callback tests.
-5. On Windows, run the extended-API Stage 3C, Stage 3D, and Stage 3E manual
-   harnesses against a disposable vault, one harness at a time:
+   delete-on-close, Stage 3E concurrency, and manual-harness regression tests.
+5. On Windows, run the extended-API Stage 3C, Stage 3D, Stage 3E, and Stage 3F
+   manual harnesses against a disposable vault, one harness at a time:
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\tests\manual_stage3c.ps1 `
      -Mount "V:" -VaultObjects ".\Vault\objects"
@@ -174,19 +191,23 @@ milestone 3D.
      -Mount "V:" -VaultObjects ".\Vault\objects"
    powershell -ExecutionPolicy Bypass -File .\tests\manual_stage3e.ps1 `
      -Mount "V:" -VaultObjects ".\Vault\objects"
+   powershell -ExecutionPolicy Bypass -File .\tests\manual_stagef.ps1 `
+     -Mount "V:" -VaultObjects ".\Vault\objects"
    ```
    The Stage 3D harness covers create/open with `FILE_FLAG_DELETE_ON_CLOSE`,
    delete cancellation, rename-before-close, empty-directory deletion, and
    final-handle object reclamation. The Stage 3E harness covers concurrent
    disjoint writes, overlapping writes with stale flush ordering, retired
    object retention until the final handle closes, and subsequent cleanup
-   retries for Windows delete-pending objects. These driver checks are run in
-   Stage 3F.
+   retries for Windows delete-pending objects. The Stage 3F harness validates
+   node-level SetDelete, cancellation, explicit POSIX deletion, delete-on-close,
+   and the ON_CLOSE/Close fallback through the actual Windows driver.
 6. Unmount and remount; confirm rename/delete results and logical identities
    persist. Use the extended-API harness for open-handle cases: legacy
    `MoveFile`/`File.Delete` calls can be rejected by Windows even when the
    adapter's callback-level tests pass.
 
-The Python test suite and local callback smoke tests pass. Actual WinFsp driver
-integration, including concurrent callback ordering on Windows, still needs
-confirmation on the target Windows machine in Stage 3F.
+The Python test suite and local callback smoke tests pass. Run
+`tests/manual_stagef.ps1` on the target Windows machine to confirm WinFsp driver
+integration and SetDelete/Cleanup/Close ordering. Stage 4 security hardening
+remains separate work.
