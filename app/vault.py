@@ -1,7 +1,9 @@
+import errno
 import json
 import os
 import shutil
 import threading
+import time
 import uuid
 
 from functools import wraps
@@ -36,10 +38,11 @@ from .paths import (
 )
 
 
-# Metadata updates are read-modify-write transactions.  A process-local lock
-# shared by Vault instances and mount adapters prevents two peer mounts from
-# overwriting each other's authenticated metadata.  This is deliberately not
-# presented as a cross-process or distributed locking mechanism.
+# Metadata updates are read-modify-write transactions.  Each vault has a
+# reentrant process mutex and an OS-backed lock file so separate Python
+# processes cannot interleave authenticated metadata transactions.  The lock
+# file is persistent and lives beside the vault; metadata replacement must
+# never replace the inode on which other processes are waiting.
 _VAULT_LOCKS = {}
 _VAULT_LOCKS_GUARD = threading.RLock()
 
@@ -53,15 +56,166 @@ def vault_path_key(vault) -> str:
     return os.path.normcase(path)
 
 
+def _vault_lock_path(vault) -> Path:
+    """Return a stable sibling lock path for a vault."""
+    try:
+        path = Path(vault.path).resolve()
+    except (AttributeError, OSError):
+        path = Path(vault.path).absolute()
+    return path.parent / f".{path.name or 'vault'}.arx.lock"
+
+
+def _lock_descriptor(fd: int) -> None:
+    """Acquire an exclusive lock, waiting without a stale-lock timeout."""
+    if os.name == "nt":
+        import msvcrt
+
+        # LK_NBLCK lets us wait indefinitely instead of inheriting the CRT's
+        # short retry timeout.  The operating system releases the lock if a
+        # process exits, so a crashed writer cannot leave a stale lock behind.
+        conflict_errors = {errno.EACCES, errno.EAGAIN}
+        if hasattr(errno, "EDEADLK"):
+            conflict_errors.add(errno.EDEADLK)
+        if hasattr(errno, "EWOULDBLOCK"):
+            conflict_errors.add(errno.EWOULDBLOCK)
+        while True:
+            os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                return
+            except OSError as exc:
+                if exc.errno not in conflict_errors:
+                    raise
+                time.sleep(0.05)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX)
+
+
+def _unlock_descriptor(fd: int) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+class _VaultLock:
+    """Reentrant process mutex plus an interprocess file lock."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._process_lock = threading.RLock()
+        self._local = threading.local()
+        self._fd = None
+        if hasattr(os, "register_at_fork"):
+            os.register_at_fork(after_in_child=self._after_fork)
+
+    @property
+    def process_lock(self):
+        """Return the mutex used for process-local mount state."""
+        return self._process_lock
+
+    def _after_fork(self) -> None:
+        # A child must not inherit a locked Python mutex or an inherited lock
+        # descriptor.  The parent's descriptor remains open, so its lock is
+        # not released by this child-side cleanup.
+        self._process_lock = threading.RLock()
+        self._local = threading.local()
+        fd, self._fd = self._fd, None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def _acquire_os(self) -> None:
+        flags = (
+            os.O_RDWR
+            | os.O_CREAT
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        fd = os.open(self.path, flags, 0o600)
+        try:
+            if os.name == "nt" and os.fstat(fd).st_size == 0:
+                # msvcrt locks a byte range, so give the persistent lock file
+                # one byte before the first Windows lock attempt.
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, b"\0")
+                os.fsync(fd)
+            _lock_descriptor(fd)
+        except Exception:
+            os.close(fd)
+            raise
+        self._fd = fd
+
+    def _release_os(self) -> None:
+        fd, self._fd = self._fd, None
+        if fd is None:
+            return
+        try:
+            _unlock_descriptor(fd)
+        finally:
+            os.close(fd)
+
+    def __enter__(self):
+        self._process_lock.acquire()
+        depth = getattr(self._local, "depth", 0)
+        if depth:
+            self._local.depth = depth + 1
+            return self
+        try:
+            self._acquire_os()
+        except Exception:
+            self._process_lock.release()
+            raise
+        self._local.depth = 1
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        depth = getattr(self._local, "depth", 0)
+        if depth <= 0:
+            raise RuntimeError("Vault lock released without acquisition")
+        if depth > 1:
+            self._local.depth = depth - 1
+            self._process_lock.release()
+            return False
+        try:
+            self._release_os()
+        finally:
+            self._local.depth = 0
+            self._process_lock.release()
+        return False
+
+    # Keep the familiar lock API for callers that use acquire/release rather
+    # than a with statement.  Nesting follows the same thread-local depth.
+    def acquire(self):
+        self.__enter__()
+
+    def release(self):
+        self.__exit__(None, None, None)
+
+
 def vault_lock(vault):
-    """Return the process-local metadata lock for a vault path."""
+    """Return the reentrant process and interprocess lock for a vault."""
     key = vault_path_key(vault)
     with _VAULT_LOCKS_GUARD:
         lock = _VAULT_LOCKS.get(key)
         if lock is None:
-            lock = threading.RLock()
+            lock = _VaultLock(_vault_lock_path(vault))
             _VAULT_LOCKS[key] = lock
         return lock
+
+
+def process_vault_lock(vault):
+    """Return only the process-local mutex for in-memory mount state."""
+    return vault_lock(vault).process_lock
 
 
 def _with_vault_lock(method):
@@ -74,7 +228,7 @@ def _with_vault_lock(method):
 
 
 def _synchronize_vault_methods(cls):
-    """Serialize complete metadata transactions, not just file replacement."""
+    """Serialize complete metadata transactions across threads and processes."""
     for name in (
         "create_file",
         "create_directory",
