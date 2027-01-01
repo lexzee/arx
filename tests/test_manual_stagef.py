@@ -9,21 +9,24 @@ def read_script() -> str:
     return SCRIPT.read_text(encoding="utf-8")
 
 
-def test_harness_separates_node_posix_and_on_close_dispositions():
+def test_harness_separates_node_and_posix_dispositions():
     script = read_script()
 
     assert "private const uint DeleteAccess = 0x00010000;" in script
     assert "private const uint DeleteAccess = 0x00100000;" not in script
     assert "private const int FileDispositionInfoEx = 21;" in script
     assert "private const uint DispositionPosixSemantics = 0x00000002;" in script
-    assert "private const uint DispositionOnClose = 0x00000008;" in script
     assert "public static void DeleteNode(SafeFileHandle handle)" in script
     assert "SetDispositionFlags(handle, DispositionDelete);" in script
-    assert "public static void DeleteOnCloseDisposition(SafeFileHandle handle)" in script
-    assert "DispositionDelete | DispositionPosixSemantics | DispositionOnClose" in script
     assert "[ArxWin32]::DeleteNode($first)" in script
     assert "[ArxWin32]::Delete($deleting)" in script
-    assert "[ArxWin32]::DeleteOnCloseDisposition($deleting)" in script
+    # WinFsp rejects ON_CLOSE disposition; the harness must not require it.
+    assert "DeleteOnCloseDisposition" not in script
+    assert "private const uint DispositionOnClose" not in script
+    assert (
+        "DispositionDelete | DispositionPosixSemantics | DispositionOnClose"
+        not in script
+    )
 
 
 def test_harness_covers_cancellation_and_delete_on_close_interfaces():
@@ -37,12 +40,13 @@ def test_harness_covers_cancellation_and_delete_on_close_interfaces():
     assert "[System.IO.File]::WriteAllText" not in script
 
 
-def test_harness_checks_close_fallback_cleanup_and_stage3f_markers():
+def test_harness_checks_close_path_cleanup_and_stage3f_markers():
     script = read_script()
 
-    assert "FILE_DISPOSITION_ON_CLOSE" in script
-    assert "Assert-PathMissing $onClosePath" in script
-    assert "Assert-ObjectRemoved $onCloseObject" in script
+    assert "Open-ArxHandle $closePath -DeleteOnClose" in script
+    assert "stagef-close-path-close" in script
+    assert "Assert-PathMissing $closePath" in script
+    assert "Assert-ObjectRemoved $closeObject" in script
     assert "-RetryPath $retryPath" in script
     assert "__stagef_" in script
     assert "all-stagef-checks-passed" in script

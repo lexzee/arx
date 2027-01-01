@@ -22,7 +22,11 @@ catch {
 # These tests exercise the actual Windows SetDelete, Cleanup, and Close paths.
 # Capture the mount with --debug when diagnosing callback ordering: Dispose can
 # return before WinFsp finishes Cleanup/Close.  All handles use FILE_SHARE_DELETE
-# and DELETE access; SYNCHRONIZE is not a substitute for DELETE access.
+# and DELETE access; SYNCHRONIZE is not a substitute for DELETE access.  WinFsp
+# rejects FILE_DISPOSITION_ON_CLOSE with STATUS_NOT_SUPPORTED, so the Close-path
+# test uses FILE_FLAG_DELETE_ON_CLOSE without that disposition API.  The callback
+# suite separately forces the missing-Cleanup fallback; Windows cannot be told to
+# omit Cleanup from this harness.
 Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
@@ -52,7 +56,6 @@ public static class ArxWin32
     private const uint RenamePosixSemantics = 0x00000002;
     private const uint DispositionDelete = 0x00000001;
     private const uint DispositionPosixSemantics = 0x00000002;
-    private const uint DispositionOnClose = 0x00000008;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct RenameInfoEx
@@ -320,16 +323,6 @@ public static class ArxWin32
     public static void Delete(SafeFileHandle handle)
     {
         SetDispositionFlags(handle, DispositionDelete | DispositionPosixSemantics);
-    }
-
-    public static void DeleteOnCloseDisposition(SafeFileHandle handle)
-    {
-        // ON_CLOSE requires POSIX semantics and a handle opened with
-        // FILE_FLAG_DELETE_ON_CLOSE.  This exercises the Close fallback when
-        // WinFsp coalesces Cleanup and Close notifications.
-        SetDispositionFlags(
-            handle,
-            DispositionDelete | DispositionPosixSemantics | DispositionOnClose);
     }
 
     public static void CancelDelete(SafeFileHandle handle)
@@ -702,34 +695,28 @@ Assert-ObjectRemoved $openObject `
     -Message "Final delete-on-close handle reclaims the object" `
     -RetryPath $retryPath
 
-Write-Host "`n[5/6] FILE_DISPOSITION_ON_CLOSE exercises the Close fallback"
-$onClosePath = Join-Path $testRoot "on-close.txt"
-$beforeOnClose = Get-ObjectSet
-Write-ArxFile $onClosePath "contents"
-$onCloseObject = Get-NewObjectName -Before $beforeOnClose `
-    -Message "Stage 3F ON_CLOSE fixture" -Text "contents"
-$reader = $null
+Write-Host "`n[5/6] Existing-file delete-on-close Cleanup and Close path"
+$closePath = Join-Path $testRoot "close-path.txt"
+$beforeClose = Get-ObjectSet
+Write-ArxFile $closePath "contents"
+$closeObject = Get-NewObjectName -Before $beforeClose `
+    -Message "Stage 3F Close-path fixture" -Text "contents"
 $deleting = $null
 try {
-    $reader = Open-ArxHandle $onClosePath
-    # ON_CLOSE requires this Win32 create flag and POSIX disposition flags.
-    $deleting = Open-ArxHandle $onClosePath -DeleteOnClose
-    [ArxWin32]::DeleteOnCloseDisposition($deleting)
-    Close-ArxHandle $deleting -Reason "stagef-on-close-disposition-close"
+    # No SetDelete or disposition call is made.  Validate the real Windows
+    # Cleanup/Close path without requiring FILE_DISPOSITION_ON_CLOSE.  The
+    # callback regression separately simulates a missing Cleanup for fallback.
+    $deleting = Open-ArxHandle $closePath -DeleteOnClose
+    Close-ArxHandle $deleting -Reason "stagef-close-path-close"
     $deleting = $null
-    Assert-PathMissing $onClosePath `
-        "ON_CLOSE disposition removes the pathname at close"
-    Assert-Equal (Read-ArxHandle $reader) "contents" `
-        "ON_CLOSE preserves the other handle contents"
-    Assert-ObjectPresent $onCloseObject `
-        "ON_CLOSE retains the object until the final handle closes"
 }
 finally {
-    Close-ArxHandle $reader -Reason "stagef-on-close-reader"
-    Close-ArxHandle $deleting -Reason "stagef-on-close-finally"
+    Close-ArxHandle $deleting -Reason "stagef-close-path-finally"
 }
-Assert-ObjectRemoved $onCloseObject `
-    -Message "Final ON_CLOSE handle reclaims the object" `
+Assert-PathMissing $closePath `
+    "Existing-file delete-on-close Close path removes the pathname"
+Assert-ObjectRemoved $closeObject `
+    -Message "Existing-file delete-on-close Close path reclaims the object" `
     -RetryPath $retryPath
 
 Write-Host "`n[6/6] Empty directory delete-on-close"

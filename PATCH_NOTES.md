@@ -105,9 +105,11 @@ SetDelete, Cleanup, and Close ordering.
   `FspCleanupDelete`, `SetDelete(false)` cancellation, explicit POSIX disposition
   deletion, `FILE_FLAG_DELETE_ON_CLOSE` creation/open, and empty-directory
   delete-on-close.
-- The harness also uses `FILE_DISPOSITION_ON_CLOSE` with POSIX semantics and a
-  handle opened with `FILE_FLAG_DELETE_ON_CLOSE` to exercise the Close fallback
-  when WinFsp coalesces Cleanup and Close notifications.
+- WinFsp rejects `FILE_DISPOSITION_ON_CLOSE` with `STATUS_NOT_SUPPORTED`; the
+  harness therefore tests an existing file's `FILE_FLAG_DELETE_ON_CLOSE` through
+  the supported Windows Cleanup/Close path without that disposition API.  The
+  callback regression separately forces the missing-Cleanup Close fallback;
+  the Windows harness does not claim to suppress Cleanup on the driver's behalf.
 - Object assertions use a persistent control-file read/close to retry pending
   Windows delete-pending unlinks after asynchronous Dispose/Cleanup/Close
   completion. Capture the mount with `--debug` when diagnosing callback order;
