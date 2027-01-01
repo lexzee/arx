@@ -67,8 +67,9 @@ from milestone 2.
   Cleanup and Close on an already detached handle are safe no-ops for the live
   namespace.
 - Delete validation rejects the vault root and non-empty directories. Stage
-  3D adds callback-level regression coverage; actual WinFsp driver callback
-  ordering remains subject to the Stage 3F Windows compatibility tests.
+  3D adds callback-level regression coverage and `tests/manual_stage3d.ps1`;
+  actual WinFsp driver callback ordering remains subject to the Stage 3F
+  Windows compatibility tests.
 
 ## Supported operations
 
@@ -135,12 +136,17 @@ from milestone 2.
    `pywin32` dependencies are Windows-only.
 4. Run `python -m pytest -q` for the metadata, crypto/path, handle-lifetime,
    and delete-on-close callback tests.
-5. On Windows, run the extended-API Stage 3C regression harness against a
-   disposable vault (the Stage 3D driver-ordering checks are Stage 3F work):
+5. On Windows, run the extended-API Stage 3C and Stage 3D manual harnesses
+   against a disposable vault, one harness at a time:
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\tests\manual_stage3c.ps1 `
      -Mount "V:" -VaultObjects ".\Vault\objects"
+   powershell -ExecutionPolicy Bypass -File .\tests\manual_stage3d.ps1 `
+     -Mount "V:" -VaultObjects ".\Vault\objects"
    ```
+   The Stage 3D harness covers create/open with `FILE_FLAG_DELETE_ON_CLOSE`,
+   delete cancellation, rename-before-close, empty-directory deletion, and
+   final-handle object reclamation. These driver checks are run in Stage 3F.
 6. Unmount and remount; confirm rename/delete results and logical identities
    persist. Use the extended-API harness for open-handle cases: legacy
    `MoveFile`/`File.Delete` calls can be rejected by Windows even when the
