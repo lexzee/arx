@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 
 from gui.resources import resource_path
 from gui.services.vault_registry import VaultRegistry, VaultRegistryError
+from gui.windows.create_vault import CreateVaultPage
 from gui.windows.dashboard import DashboardPage
 
 
@@ -57,7 +58,7 @@ class PlaceholderPage(QWidget):
 
 
 class MainWindow(QMainWindow):
-    """Application shell with sidebar navigation and a vault registry dashboard."""
+    """Application shell with sidebar navigation and vault management pages."""
 
     _NAVIGATION = (
         ("dashboard", "Dashboard"),
@@ -191,13 +192,14 @@ class MainWindow(QMainWindow):
         self.dashboard.refresh_requested.connect(self._reload_registry)
         self.dashboard.remove_requested.connect(self._remove_vault)
 
+        self.create_vault_page = CreateVaultPage(
+            registry=self.registry,
+            on_back=lambda: self.navigate_to("dashboard"),
+        )
+        self.create_vault_page.created.connect(self._on_vault_created)
+        self._add_page("create", self.create_vault_page)
+
         destinations = (
-            (
-                "create",
-                "Create Vault",
-                "Vault creation will be connected in GUI Stage 3. This screen is "
-                "a navigation placeholder; no vault is created from it.",
-            ),
             (
                 "unlock",
                 "Unlock Vault",
@@ -272,6 +274,10 @@ class MainWindow(QMainWindow):
             error = str(exc)
         self.dashboard.set_entries(entries, error)
 
+    def _on_vault_created(self, _path: str) -> None:
+        self.registry_error = None
+        self.refresh_dashboard()
+
     def _add_page(self, key: str, page: QWidget) -> None:
         self._pages[key] = page
         self.page_stack.addWidget(page)
@@ -288,8 +294,20 @@ class MainWindow(QMainWindow):
         if key in self._pages:
             self._show_page(key)
 
+    def closeEvent(self, event) -> None:
+        create_page = getattr(self, "create_vault_page", None)
+        if create_page is not None and create_page.is_creating():
+            QMessageBox.information(
+                self,
+                "Vault creation in progress",
+                "Please wait for vault creation to finish before closing.",
+            )
+            event.ignore()
+            return
+        super().closeEvent(event)
+
     def navigate_to(self, key: str) -> None:
-        """Navigate to a foundation page by its stable navigation key."""
+        """Navigate to a page by its stable navigation key."""
         if key not in self._rows:
             raise KeyError(key)
         row = self._rows[key]

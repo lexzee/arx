@@ -121,8 +121,8 @@ class DashboardPage(QWidget):
         empty_layout.addWidget(empty_title)
 
         empty_description = QLabel(
-            "Add an existing vault folder to see its location and status here. "
-            "Creation and unlocking remain in later GUI stages."
+            "Add an existing vault folder, or choose Create vault to make a new "
+            "one. Unlocking remains in a later GUI stage."
         )
         empty_description.setObjectName("emptyDescription")
         empty_description.setAlignment(Qt.AlignmentFlag.AlignCenter)

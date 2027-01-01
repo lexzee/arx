@@ -234,3 +234,38 @@ QFrame#statusDot[status="inaccessible"] {
 QFrame#statusDot[status="invalid"] {
     background-color: #f87171;
 }
+
+QFrame#formCard {
+    background-color: #111c2e;
+    border: 1px solid #1e293b;
+    border-radius: 12px;
+}
+
+QLabel#formLabel {
+    color: #cbd5e1;
+    font-size: 13px;
+    font-weight: bold;
+}
+
+QLabel#formHint {
+    color: #94a3b8;
+    font-size: 12px;
+}
+
+QLineEdit#formInput {
+    background-color: #0b1220;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    color: #f8fafc;
+    padding: 10px 12px;
+    selection-background-color: #0891b2;
+}
+
+QLineEdit#formInput:focus {
+    border: 1px solid #22d3ee;
+}
+
+QLineEdit#formInput:disabled {
+    color: #64748b;
+    background-color: #0f172a;
+}

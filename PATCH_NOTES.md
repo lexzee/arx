@@ -39,6 +39,25 @@ transaction locking while keeping mount-only state explicitly process-local.
   placeholders. Registry tests cover persistence, validation, removal, missing
   and inaccessible paths, and dashboard status updates.
 
+## GUI Stage 3 — Vault Creation
+
+- Add a Create Vault screen with an editable destination, folder picker, masked
+  password and confirmation fields, and inline validation errors.
+- GUI password policy requires at least 12 characters with a letter and a
+  number, plus matching confirmation. Passwords are never written to the vault
+  registry or application settings; fields are cleared after successful creation
+  or cancellation.
+- `CreateVaultWorker` runs the existing `Vault.create()` directly in a `QThread`,
+  keeping Argon2/key wrapping and filesystem creation off the UI thread. Busy
+  controls prevent duplicate submissions, and engine errors are shown inline so
+  the form can be retried.
+- Successful creation registers the new vault path and offers dashboard
+  navigation. It does not authenticate, unlock, or mount the vault; those remain
+  later-stage operations. Closing the main window is blocked while creation is
+  active to avoid abandoning the worker.
+- Tests cover password rules, invalid input, background-thread execution,
+  successful registration, password clearing, and worker error recovery.
+
 ## Rename, replacement, and handle identity
 
 - A logical vault entry has an identity separate from its encrypted object ID.
