@@ -91,9 +91,12 @@ milestone 3D.
   idle remount rebuilds its namespace from current encrypted metadata. The
   process-local coordination is not a cross-process or distributed lock; separate
   Python processes must not concurrently modify the same vault.
-- The new callback-level tests cover peer namespaces, disjoint and overlapping
-  writes, and serialized metadata transactions. They do not replace the Stage 3F
-  Windows/WinFsp compatibility validation.
+- The callback-level tests cover peer namespaces, disjoint and overlapping
+  writes, and serialized metadata transactions. `tests/manual_stage3e.ps1`
+  adds Windows checks for concurrent positioned writes, stale flush ordering,
+  and retired-object lifetime. The manual harness runs against one mounted
+  vault; it does not treat two separate CLI mount processes as shared-state
+  peers. These checks do not replace Stage 3F Windows/WinFsp validation.
 
 ## Supported operations
 
@@ -161,17 +164,22 @@ milestone 3D.
    `pywin32` dependencies are Windows-only.
 4. Run `python -m pytest -q` for the metadata, crypto/path, handle-lifetime,
    delete-on-close, and Stage 3E concurrency callback tests.
-5. On Windows, run the extended-API Stage 3C and Stage 3D manual harnesses
-   against a disposable vault, one harness at a time:
+5. On Windows, run the extended-API Stage 3C, Stage 3D, and Stage 3E manual
+   harnesses against a disposable vault, one harness at a time:
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\tests\manual_stage3c.ps1 `
      -Mount "V:" -VaultObjects ".\Vault\objects"
    powershell -ExecutionPolicy Bypass -File .\tests\manual_stage3d.ps1 `
      -Mount "V:" -VaultObjects ".\Vault\objects"
+   powershell -ExecutionPolicy Bypass -File .\tests\manual_stage3e.ps1 `
+     -Mount "V:" -VaultObjects ".\Vault\objects"
    ```
    The Stage 3D harness covers create/open with `FILE_FLAG_DELETE_ON_CLOSE`,
    delete cancellation, rename-before-close, empty-directory deletion, and
-   final-handle object reclamation. These driver checks are run in Stage 3F.
+   final-handle object reclamation. The Stage 3E harness covers concurrent
+   disjoint writes, overlapping writes with stale flush ordering, and retired
+   object retention until the final handle closes. These driver checks are run
+   in Stage 3F.
 6. Unmount and remount; confirm rename/delete results and logical identities
    persist. Use the extended-API harness for open-handle cases: legacy
    `MoveFile`/`File.Delete` calls can be rejected by Windows even when the

@@ -761,8 +761,10 @@ def test_peer_mount_overlapping_writes_use_last_write_order(tmp_path):
     # This is the last overlapping write.  Flushing the other handle afterwards
     # must not resurrect its stale independent buffer.
     peer.write(right, b"RIGHT", 1, False, False)
-    ops.flush(left)
+    # Flush the older left buffer last.  With independent buffers this would
+    # resurrect LEFT; a shared buffer must retain the last write, RIGHT.
     peer.flush(right)
+    ops.flush(left)
 
     assert vault.read_file_bytes("shared.txt", data_key) == b"aRIGHT"
 
