@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import threading
+import time
 import types
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -72,7 +75,7 @@ from app.filesystem import (
     NTStatusDirectoryNotEmpty,
     NTStatusObjectNameNotFound,
 )
-from app.vault import Vault
+from app.vault import Vault, vault_lock
 
 
 ACCESS = 0xC0000000  # GENERIC_READ | GENERIC_WRITE
@@ -727,3 +730,110 @@ def test_set_delete_rejects_non_empty_directory(tmp_path):
 
     ops.close(child)
     ops.close(directory)
+
+
+def test_peer_mounts_share_namespace_and_preserve_disjoint_writes(tmp_path):
+    ops, vault, data_key = make_operations(tmp_path)
+    create_file(ops, "shared.txt", b"abcdef")
+    left = ops.open("\\shared.txt", 0, ACCESS)
+
+    # Use a distinct Vault and adapter instance to represent a second mount.
+    peer = ARXOperations(Vault(vault.path), data_key)
+    right = peer.open("\\shared.txt", 0, ACCESS)
+    assert left.node is right.node
+
+    ops.write(left, b"AB", 0, False, False)
+    peer.write(right, b"EF", 4, False, False)
+    ops.flush(left)
+    peer.flush(right)
+
+    assert vault.read_file_bytes("shared.txt", data_key) == b"ABcdEF"
+
+
+def test_peer_mount_overlapping_writes_use_last_write_order(tmp_path):
+    ops, vault, data_key = make_operations(tmp_path)
+    create_file(ops, "shared.txt", b"abcdef")
+    left = ops.open("\\shared.txt", 0, ACCESS)
+    peer = ARXOperations(Vault(vault.path), data_key)
+    right = peer.open("\\shared.txt", 0, ACCESS)
+
+    ops.write(left, b"LEFT", 1, False, False)
+    # This is the last overlapping write.  Flushing the other handle afterwards
+    # must not resurrect its stale independent buffer.
+    peer.write(right, b"RIGHT", 1, False, False)
+    ops.flush(left)
+    peer.flush(right)
+
+    assert vault.read_file_bytes("shared.txt", data_key) == b"aRIGHT"
+
+
+def test_vault_instances_serialize_metadata_read_modify_write(
+    tmp_path, monkeypatch
+):
+    _ops, vault, data_key = make_operations(tmp_path)
+    first = Vault(vault.path)
+    second = Vault(vault.path)
+    assert vault_lock(first) is vault_lock(second)
+
+    original_load = Vault._load_metadata
+    guard = threading.Lock()
+    start = threading.Barrier(2)
+    active = 0
+    maximum_active = 0
+
+    def measured_load(self, key):
+        nonlocal active, maximum_active
+        with guard:
+            active += 1
+            maximum_active = max(maximum_active, active)
+        try:
+            # Make an unlocked read-modify-write race observable without
+            # relying on thread scheduling luck.
+            time.sleep(0.01)
+            return original_load(self, key)
+        finally:
+            with guard:
+                active -= 1
+
+    monkeypatch.setattr(Vault, "_load_metadata", measured_load)
+
+    def create(vault_instance, name):
+        start.wait()
+        vault_instance.create_file(name, data_key)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(create, first, "first.txt"),
+            pool.submit(create, second, "second.txt"),
+        ]
+        for future in futures:
+            future.result(timeout=5)
+
+    assert maximum_active == 1
+    assert set(vault._load_metadata(data_key)["objects"]) == {
+        "first.txt", "second.txt"
+    }
+
+
+def test_peer_mounts_serialize_concurrent_namespace_changes(tmp_path):
+    first, vault, data_key = make_operations(tmp_path)
+    second = ARXOperations(Vault(vault.path), data_key)
+    start = threading.Barrier(2)
+
+    def create(ops, name):
+        start.wait()
+        return create_file(ops, name, name.encode("ascii"))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(create, first, "first.txt"),
+            pool.submit(create, second, "second.txt"),
+        ]
+        for future in futures:
+            future.result(timeout=5)
+
+    assert set(vault._load_metadata(data_key)["objects"]) == {
+        "first.txt", "second.txt"
+    }
+    assert read_all(first, first.open("\\second.txt", 0, ACCESS)) == b"second.txt"
+    assert read_all(second, second.open("\\first.txt", 0, ACCESS)) == b"first.txt"
