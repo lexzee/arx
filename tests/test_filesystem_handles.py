@@ -311,6 +311,46 @@ def test_debug_trace_reports_close_lifecycle(tmp_path, capsys):
     assert "open_state=0" in close_lines[1]
 
 
+def test_debug_trace_reports_pending_object_unlink_error(
+    tmp_path, monkeypatch, capsys
+):
+    from pathlib import Path
+
+    from app.filesystem import _trace_winfsp_callbacks
+
+    ops, vault, _key = make_operations(tmp_path)
+    _trace_winfsp_callbacks(ops)
+    context = ops.create(
+        "\\source.txt", 0, ACCESS, ARCHIVE, None, 0
+    )
+    initial_object = context.node.object_id
+    ops.write(context, b"source", 0, False, False)
+    ops.flush(context)
+    object_path = vault.objects_path / initial_object
+    original_unlink = Path.unlink
+
+    def fail_initial_unlink(path, *args, **kwargs):
+        if path == object_path:
+            error = PermissionError(13, "Access is denied")
+            error.winerror = 32
+            raise error
+        return original_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_initial_unlink)
+    ops.cleanup(context, "\\source.txt", 0)
+    ops.close(context)
+
+    trace = capsys.readouterr().err
+    assert f"ARX:object-delete object={initial_object} reason=pending" in trace
+    assert (
+        f"ARX:object-delete object={initial_object} reason=unlink-error"
+        in trace
+    )
+    assert "winerror=32" in trace
+    assert object_path.exists()
+    assert initial_object in ops._pending_object_deletions
+
+
 def test_debug_interop_trace_preserves_open_identity(tmp_path, monkeypatch, capsys):
     from cffi import FFI
 

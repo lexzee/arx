@@ -34,6 +34,11 @@ delete support from milestone 2.
   objects that are no longer referenced by the live namespace, an open state,
   or a peer mount in the same process. If a peer has retained objects,
   mount-time orphan collection is deferred rather than risking its handles.
+- Debug mounts additionally emit `ARX:object-delete` records for pending
+  generations. They distinguish open-handle, live-namespace, open-state, and
+  peer-reference guards from the actual `unlink` result, including the Windows
+  error code when deletion is denied. These records are diagnostic only and do
+  not change reclamation policy.
 - Metadata writes continue to use the authenticated temporary-file + atomic
   replacement path. No plaintext staging files are created.
 

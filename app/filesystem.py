@@ -317,6 +317,7 @@ class ARXOperations(BaseFileSystemOperations):
         self._file_write_states: dict[str, FileWriteState] = {}
         self._pending_object_deletions: set[str] = set()
         self._trace_next_open_id = 0
+        self._trace_debug = False
 
         with self._active_instances_lock:
             self._active_instances.add(self)
@@ -899,49 +900,97 @@ class ARXOperations(BaseFileSystemOperations):
         return state
 
 
+    def _trace_object_deletion(self, object_id: str, reason: str, **details) -> None:
+        """Report why a pending object was retained when debug tracing is on."""
+        if not self._trace_debug:
+            return
+        import sys
+
+        suffix = " ".join(f"{key}={value}" for key, value in details.items())
+        print(
+            f"ARX:object-delete object={object_id} reason={reason}"
+            + (f" {suffix}" if suffix else ""),
+            file=sys.stderr,
+            flush=True,
+        )
+
     def _delete_object_if_unreferenced(self, object_id: str) -> None:
-        if self._open_handles.get(object_id, 0) > 0:
+        open_count = self._open_handles.get(object_id, 0)
+        if open_count > 0:
+            if object_id in self._pending_object_deletions:
+                self._trace_object_deletion(
+                    object_id, "open-handle", open_count=open_count
+                )
             return
         if object_id not in self._pending_object_deletions:
             return
+        self._trace_object_deletion(object_id, "pending", open_count=open_count)
 
         # Never collect an object that is still the current generation of a
         # live namespace entry, even if metadata and the in-memory index are
         # temporarily out of sync during an operation.
-        if any(
-            node.attached
+        live_nodes = [
+            node
+            for node in list(self._nodes.values())
+            if node.attached
             and not node.is_directory
             and node.object_id == object_id
-            for node in list(self._nodes.values())
-        ):
+        ]
+        if live_nodes:
+            self._trace_object_deletion(
+                object_id,
+                "live-namespace",
+                nodes=[f"{node.path}:{node.object_id}" for node in live_nodes],
+            )
             return
 
         # A state keeps all of its retired generations until its final handle
         # closes.  This also covers a detached node whose current object was
         # retired by replacement or deletion.
-        for state in list(self._file_write_states.values()):
-            if not state.contexts:
-                continue
-            if (
+        open_states = [
+            state
+            for state in list(self._file_write_states.values())
+            if state.contexts
+            and (
                 state.object_id == object_id
                 or object_id in state.retired_object_ids
-            ):
-                return
+            )
+        ]
+        if open_states:
+            self._trace_object_deletion(
+                object_id,
+                "open-state",
+                states=[
+                    f"0x{id(state):x}:{state.object_id}"
+                    for state in open_states
+                ],
+            )
+            return
 
         if self._object_has_peer_reference(self, object_id):
+            self._trace_object_deletion(object_id, "peer-reference")
             return
 
         try:
             object_id = validate_object_id(object_id)
         except ValueError:
+            self._trace_object_deletion(object_id, "invalid-object-id")
             return
         try:
             (self.vault.objects_path / object_id).unlink(missing_ok=True)
-        except OSError:
+        except OSError as exc:
             # Windows can transiently deny deletion while another thread has
             # the object open.  Keep it pending for a later close or mount.
+            self._trace_object_deletion(
+                object_id,
+                "unlink-error",
+                errno=exc.errno,
+                winerror=getattr(exc, "winerror", None),
+                error=str(exc),
+            )
             return
         self._pending_object_deletions.discard(object_id)
+        self._trace_object_deletion(object_id, "unlinked")
 
     def _retire_object(self, object_id: str, state: FileWriteState | None = None):
         if not object_id:
@@ -1782,6 +1831,8 @@ def _trace_winfsp_callbacks(operations):
     """Log callback inputs and failures when a debug mount is requested."""
     import reprlib
     import sys
+
+    operations._trace_debug = True
 
     names = (
         "create",
