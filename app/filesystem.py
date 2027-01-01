@@ -24,7 +24,12 @@ from .paths import (
     validate_vault_name,
     vault_name_collision_key,
 )
-from .vault import VaultError, vault_lock, vault_path_key
+from .vault import (
+    VaultError,
+    process_vault_lock,
+    vault_lock,
+    vault_path_key,
+)
 
 try:
     from winfspy import (
@@ -406,15 +411,19 @@ class ARXOperations(BaseFileSystemOperations):
                 # metadata written through a direct Vault caller since the
                 # previous mount.
                 if not self._shared_state.initialized or not self._open_contexts:
-                    self._reset_shared_namespace()
-                    peers = self._active_peers(self)
-                    if not any(
-                        peer._pending_object_deletions for peer in peers
-                    ):
-                        self.vault.collect_orphan_objects(data_key)
-                    self._build_index(data_key)
-                    self._refresh_volume_info()
-                    self._shared_state.initialized = True
+                    # Serialize the metadata snapshot and mount-time orphan
+                    # scan with Vault writers in other processes.  The
+                    # in-memory namespace itself remains process-local.
+                    with vault_lock(self.vault):
+                        self._reset_shared_namespace()
+                        peers = self._active_peers(self)
+                        if not any(
+                            peer._pending_object_deletions for peer in peers
+                        ):
+                            self.vault.collect_orphan_objects(data_key)
+                        self._build_index(data_key)
+                        self._refresh_volume_info()
+                        self._shared_state.initialized = True
                 else:
                     self._refresh_volume_info()
         except Exception:
@@ -441,7 +450,7 @@ class ARXOperations(BaseFileSystemOperations):
         with cls._shared_states_lock:
             state = cls._shared_states.get(key)
             if state is None:
-                state = _VaultSharedState(vault_lock(vault))
+                state = _VaultSharedState(process_vault_lock(vault))
                 cls._shared_states[key] = state
             return key, state
 

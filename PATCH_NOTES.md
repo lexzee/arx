@@ -1,9 +1,10 @@
-# Lexzee Vault writable-mount milestone 3E
+# Lexzee Vault writable-mount milestones
 
-This build adds process-local concurrent-access coordination and consistent
-shared state for multiple mounts of the same vault, while preserving the stable
-open-handle identity, replacement handling, and delete-on-close lifecycle from
-milestone 3D.
+This build preserves the stable open-handle identity, replacement handling,
+delete-on-close lifecycle, and concurrent-access coordination from milestones
+3D through 3F. Stage 3F adds Windows/WinFsp compatibility validation for
+SetDelete, Cleanup, and Close ordering. Stage 4 adds cross-process metadata
+transaction locking while keeping mount-only state explicitly process-local.
 
 ## Rename, replacement, and handle identity
 
@@ -69,8 +70,8 @@ milestone 3D.
   namespace.
 - Delete validation rejects the vault root and non-empty directories. Stage
   3D adds callback-level regression coverage and `tests/manual_stage3d.ps1`;
-  actual WinFsp driver callback ordering remains subject to the Stage 3F
-  Windows compatibility tests.
+  Stage 3F adds `tests/manual_stagef.ps1` for actual WinFsp SetDelete/Cleanup/
+  Close ordering validation.
 
 ## Concurrent access and consistency (Stage 3E)
 
@@ -88,16 +89,69 @@ milestone 3D.
   persists the shared buffer rather than allowing an older independent buffer
   to overwrite a newer peer write.
 - A mount created while peer handles are open joins that live shared state. An
-  idle remount rebuilds its namespace from current encrypted metadata. The
-  process-local coordination is not a cross-process or distributed lock; separate
-  Python processes must not concurrently modify the same vault.
+  idle remount rebuilds its namespace from current encrypted metadata. This
+  namespace and its open-handle/write-state coordination remain process-local;
+  Stage 4 separately serializes metadata transactions across Python processes.
 - The callback-level tests cover peer namespaces, disjoint and overlapping
   writes, and serialized metadata transactions. `tests/manual_stage3e.ps1`
   adds Windows checks for concurrent positioned writes, stale flush ordering,
   retired-object lifetime, and pending-delete retries. The manual harness runs
   against one mounted vault; it does not treat two separate CLI mount processes
-  as shared-state peers. These checks do not replace Stage 3F Windows/WinFsp
-  validation.
+  as shared-state peers. These checks do not replace the Stage 3F Windows/WinFsp
+  validation in `tests/manual_stagef.ps1`.
+
+## Windows compatibility validation (Stage 3F)
+
+- `tests/manual_stagef.ps1` exercises node-level `SetDelete` without
+  `FspCleanupDelete`, `SetDelete(false)` cancellation, explicit POSIX disposition
+  deletion, `FILE_FLAG_DELETE_ON_CLOSE` creation/open, and empty-directory
+  delete-on-close.
+- WinFsp rejects `FILE_DISPOSITION_ON_CLOSE` with `STATUS_NOT_SUPPORTED`; the
+  harness therefore tests an existing file's `FILE_FLAG_DELETE_ON_CLOSE` through
+  the supported Windows Cleanup/Close path without that disposition API.  The
+  callback regression separately forces the missing-Cleanup Close fallback;
+  the Windows harness does not claim to suppress Cleanup on the driver's behalf.
+- Object assertions use a persistent control-file read/close to retry pending
+  Windows delete-pending unlinks after asynchronous Dispose/Cleanup/Close
+  completion. Capture the mount with `--debug` when diagnosing callback order;
+  harness success does not replace review of the `ARX:cleanup`, `ARX:close`, and
+  `ARX:object-delete` traces.
+- This is a manual Windows compatibility test. It is not executed by the Linux
+  callback suite. The complete Stage 3F harness passed on the target Windows
+  machine; Stage 4 cross-process metadata locking is separate work.
+
+## Cross-process metadata locking (Stage 4)
+
+- Vault metadata read-modify-write methods use a reentrant process mutex plus
+  an operating-system file lock. Separate Python processes therefore cannot
+  interleave authenticated metadata read-modify-write transactions, and nested
+  Vault calls do not reacquire the operating-system lock recursively.
+- The persistent lock file is a sibling named `.<vault-name>.arx.lock`. It is
+  not replaced by encrypted-metadata replacement or removed by vault
+  destruction, so waiters always lock the same inode. The operating system
+  releases the lock when a process exits; a crashed writer does not leave a
+  stale lock file that blocks later writers.
+- Mount initialization takes the same lock while taking its metadata snapshot
+  and performing the mount-time orphan scan. Encrypted metadata still uses a
+  unique temporary file, `fsync`, and atomic `os.replace`.
+- `tests/test_vault_locking.py` verifies exclusion between spawned processes
+  and preserves concurrent metadata creations. Run it on Windows as well as
+  Linux; the lock uses `fcntl.flock` on POSIX and `msvcrt.locking` on Windows.
+- `tests/manual_stage4.ps1` is a self-contained direct-`Vault` harness. It
+  creates a disposable vault, checks nested reentrant exclusion between
+  spawned Python processes, and verifies that concurrent creators preserve
+  both metadata updates. It does not require a WinFsp mount; run it on Windows
+  to exercise `msvcrt.locking`, and use `-KeepArtifacts` to retain the encrypted
+  test vault for diagnosis. `-Mount` and `-VaultObjects` are accepted only for
+  compatibility with earlier harness command lines; they do not select a target
+  and produce a warning because Stage 4 always uses its disposable vault.
+- This stage serializes metadata transactions on local vault storage. It does
+  not provide a distributed lock, a shared cross-process namespace, a shared
+  open-handle registry, or coordinated write buffers. Independent writable
+  mount processes are not supported concurrently: use one writable mount
+  process at a time (or direct `Vault` callers without mounted handles), and
+  remount after another process changes metadata. Mount-time orphan collection
+  and final-close unlinking remain process-local.
 
 ## Supported operations
 
@@ -150,8 +204,9 @@ milestone 3D.
 - Replacing a non-empty directory.
 - Rename/delete of the vault root.
 - Full Windows timestamp and attribute semantics.
-- Cross-process concurrent modification of the same vault (the Stage 3E lock is
-  process-local).
+- Fully coherent concurrent writable mounts in separate processes. Stage 4
+  locks metadata transactions, but independent writable mount processes still
+  require a single-writer policy and remounting between processes.
 - Files larger than 64 MiB when opened for modification (existing RAM-buffer
   limit).
 
@@ -164,9 +219,12 @@ milestone 3D.
    files) before running `pip install -e .` if needed. The `winfspy` and
    `pywin32` dependencies are Windows-only.
 4. Run `python -m pytest -q` for the metadata, crypto/path, handle-lifetime,
-   delete-on-close, and Stage 3E concurrency callback tests.
-5. On Windows, run the extended-API Stage 3C, Stage 3D, and Stage 3E manual
-   harnesses against a disposable vault, one harness at a time:
+   delete-on-close, Stage 3E concurrency, Stage 4 cross-process locking, and
+   manual-harness regression tests. On Windows, also run
+   `python -m pytest -q tests/test_vault_locking.py` to exercise the Windows
+   file-lock backend.
+5. On Windows, run the extended-API Stage 3C, Stage 3D, Stage 3E, and Stage 3F
+   manual harnesses against a disposable vault, one harness at a time:
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\tests\manual_stage3c.ps1 `
      -Mount "V:" -VaultObjects ".\Vault\objects"
@@ -174,19 +232,30 @@ milestone 3D.
      -Mount "V:" -VaultObjects ".\Vault\objects"
    powershell -ExecutionPolicy Bypass -File .\tests\manual_stage3e.ps1 `
      -Mount "V:" -VaultObjects ".\Vault\objects"
+   powershell -ExecutionPolicy Bypass -File .\tests\manual_stagef.ps1 `
+     -Mount "V:" -VaultObjects ".\Vault\objects"
    ```
    The Stage 3D harness covers create/open with `FILE_FLAG_DELETE_ON_CLOSE`,
    delete cancellation, rename-before-close, empty-directory deletion, and
    final-handle object reclamation. The Stage 3E harness covers concurrent
    disjoint writes, overlapping writes with stale flush ordering, retired
    object retention until the final handle closes, and subsequent cleanup
-   retries for Windows delete-pending objects. These driver checks are run in
-   Stage 3F.
+   retries for Windows delete-pending objects. The Stage 3F harness validates
+   node-level SetDelete, cancellation, explicit POSIX deletion, delete-on-close,
+   and existing-file Cleanup/Close behavior through the actual Windows driver.
+   Run the Stage 4 direct-process harness separately; it does not need a mount:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\tests\manual_stage4.ps1
+   ```
+   Add `-KeepArtifacts` to retain its disposable encrypted vault for diagnosis.
+   If reusing the earlier `-Mount`/`-VaultObjects` arguments, the harness warns
+   that they are compatibility-only; omit them for the direct-process test.
 6. Unmount and remount; confirm rename/delete results and logical identities
    persist. Use the extended-API harness for open-handle cases: legacy
    `MoveFile`/`File.Delete` calls can be rejected by Windows even when the
    adapter's callback-level tests pass.
 
-The Python test suite and local callback smoke tests pass. Actual WinFsp driver
-integration, including concurrent callback ordering on Windows, still needs
-confirmation on the target Windows machine in Stage 3F.
+The Python test suite and local callback smoke tests pass, and the complete
+Stage 3F Windows manual harness passed on the target machine. Stage 4 adds
+cross-process metadata locking; the independent-mount namespace and write-buffer
+limitations described above remain intentional.
