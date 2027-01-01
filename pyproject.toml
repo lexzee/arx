@@ -11,16 +11,21 @@ dependencies = [
     "cryptography>=44.0",
     "argon2-cffi>=23.1",
     "platformdirs>=4.2",
+    "PySide6>=6.8",
     "pywin32>=312; sys_platform == 'win32'",
     "winfspy>=0.8.4; sys_platform == 'win32'"
 ]
 
 [project.scripts]
 arx = "app.cli:main"
+lexzee-vault = "gui.main:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["app"]
+include = ["app*", "gui*"]
+
+[tool.setuptools.package-data]
+gui = ["resources/styles/*.qss", "resources/icons/*.svg"]
 
 [tool.pytest.ini_options]
 pythonpath = ["app"]

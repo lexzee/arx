@@ -6,6 +6,22 @@ delete-on-close lifecycle, and concurrent-access coordination from milestones
 SetDelete, Cleanup, and Close ordering. Stage 4 adds cross-process metadata
 transaction locking while keeping mount-only state explicitly process-local.
 
+## GUI Stage 1 — Foundation
+
+- Add a separate PySide6 desktop bootstrap and `lexzee-vault` entry point while
+  preserving the existing `arx` CLI entry point and vault engine.
+- Add the main window, sidebar navigation, dashboard layout, dark navy/cyan
+  theme, application-icon placeholder, and explicit empty state for unregistered
+  vaults. Create, unlock, manager, and settings destinations are navigation
+  placeholders only; this stage does not perform vault operations.
+- Launch with `lexzee-vault` after installation or `python -m gui.main` from the
+  checkout. Heavy vault operations remain assigned to later GUI stages and must
+  use Qt workers rather than the UI thread.
+- `tests/test_gui_foundation.py` covers bootstrap, empty-state rendering, and
+  navigation with Qt's minimal test platform. `tests/test_gui_packaging.py`
+  checks the entry point and packaged resources without requiring Qt. On hosts
+  without Qt native libraries, the Qt test module is skipped explicitly.
+
 ## Rename, replacement, and handle identity
 
 - A logical vault entry has an identity separate from its encrypted object ID.

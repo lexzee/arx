@@ -1,0 +1,235 @@
+"""Main desktop window, sidebar navigation, and foundation placeholders."""
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QPushButton,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from gui.resources import resource_path
+from gui.windows.dashboard import DashboardPage
+
+
+class PlaceholderPage(QWidget):
+    """A navigation destination for a screen implemented in a later stage."""
+
+    def __init__(self, title: str, description: str, on_back, parent=None):
+        super().__init__(parent)
+        self.setObjectName(title.lower().replace(" ", "") + "Page")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(34, 30, 34, 30)
+        outer.addStretch()
+
+        card = QFrame()
+        card.setObjectName("emptyState")
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(34, 34, 34, 34)
+        card_layout.setSpacing(14)
+
+        title_label = QLabel(title)
+        title_label.setObjectName("pageTitle")
+        card_layout.addWidget(title_label)
+        description_label = QLabel(description)
+        description_label.setObjectName("placeholderDescription")
+        description_label.setWordWrap(True)
+        card_layout.addWidget(description_label)
+
+        back_button = QPushButton("Back to Dashboard")
+        back_button.setObjectName("secondaryButton")
+        back_button.clicked.connect(lambda _checked=False: on_back())
+        card_layout.addWidget(back_button, 0, Qt.AlignmentFlag.AlignLeft)
+
+        outer.addWidget(card)
+        outer.addStretch()
+
+
+class MainWindow(QMainWindow):
+    """Application shell with a dark sidebar and stacked foundation pages."""
+
+    _NAVIGATION = (
+        ("dashboard", "Dashboard"),
+        ("create", "Create Vault"),
+        ("unlock", "Unlock Vault"),
+        ("manager", "Vault Manager"),
+        ("settings", "Settings"),
+    )
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("mainWindow")
+        self.setWindowTitle("LEXZEE VAULT - Encrypted storage")
+        self.setWindowIcon(QIcon(resource_path("icons/arx.svg")))
+        self.resize(1280, 800)
+        self.setMinimumSize(1024, 680)
+
+        self._pages = {}
+        self._rows = {}
+        self._current_key = "dashboard"
+
+        central = QWidget()
+        central.setObjectName("centralWidget")
+        self.setCentralWidget(central)
+        root = QHBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        self.sidebar_container = QFrame()
+        self.sidebar_container.setObjectName("sidebarContainer")
+        self.sidebar_container.setFixedWidth(250)
+        self.sidebar_layout = QVBoxLayout(self.sidebar_container)
+        self.sidebar_layout.setContentsMargins(18, 24, 18, 20)
+        self.sidebar_layout.setSpacing(14)
+        self._build_brand()
+        self.sidebar_layout.addSpacing(12)
+
+        section = QLabel("WORKSPACE")
+        section.setObjectName("sidebarSection")
+        self.sidebar_layout.addWidget(section)
+
+        self.sidebar = QListWidget()
+        self.sidebar.setObjectName("sidebar")
+        self.sidebar.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.sidebar_layout.addWidget(self.sidebar, 1)
+        self._build_sidebar_engine_card()
+        root.addWidget(self.sidebar_container)
+
+        self.content = QWidget()
+        self.content.setObjectName("contentArea")
+        content_layout = QVBoxLayout(self.content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        self.page_stack = QStackedWidget()
+        self.page_stack.setObjectName("pageStack")
+        content_layout.addWidget(self.page_stack)
+        root.addWidget(self.content, 1)
+
+        self._build_pages()
+        self.sidebar.currentRowChanged.connect(self._on_navigation_changed)
+        self.sidebar.setCurrentRow(0)
+
+    @property
+    def current_page_key(self) -> str:
+        return self._current_key
+
+    def _build_brand(self) -> None:
+        brand = QHBoxLayout()
+        brand.setSpacing(12)
+        icon_label = QLabel()
+        icon_label.setObjectName("brandIcon")
+        icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon_label.setFixedSize(42, 42)
+        pixmap = QIcon(resource_path("icons/arx.svg")).pixmap(32, 32)
+        if pixmap.isNull():
+            icon_label.setText("LV")
+        else:
+            icon_label.setPixmap(pixmap)
+        brand.addWidget(icon_label)
+
+        names = QVBoxLayout()
+        names.setSpacing(2)
+        title = QLabel("LEXZEE VAULT")
+        title.setObjectName("brandTitle")
+        subtitle = QLabel("Encrypted storage")
+        subtitle.setObjectName("brandSubtitle")
+        names.addWidget(title)
+        names.addWidget(subtitle)
+        brand.addLayout(names, 1)
+        self.sidebar_layout.addLayout(brand)
+
+    def _build_sidebar_engine_card(self) -> None:
+        self.sidebar_layout.addStretch()
+        card = QFrame()
+        card.setObjectName("engineCard")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(4)
+        eyebrow = QLabel("GUI FOUNDATION")
+        eyebrow.setObjectName("sidebarEyebrow")
+        note = QLabel("Core engine unchanged")
+        note.setObjectName("sidebarNote")
+        note.setWordWrap(True)
+        layout.addWidget(eyebrow)
+        layout.addWidget(note)
+        self.sidebar_layout.addWidget(card)
+
+    def _build_sidebar(self) -> None:
+        for row, (key, title) in enumerate(self._NAVIGATION):
+            item = QListWidgetItem(title)
+            item.setData(Qt.ItemDataRole.UserRole, key)
+            self.sidebar.addItem(item)
+            self._rows[key] = row
+
+    def _build_pages(self) -> None:
+        # Populate row metadata before the initial current-row signal is sent.
+        self._build_sidebar()
+        self.dashboard = DashboardPage()
+        self._add_page("dashboard", self.dashboard)
+        self.dashboard.create_requested.connect(lambda: self.navigate_to("create"))
+        self.dashboard.unlock_requested.connect(lambda: self.navigate_to("unlock"))
+
+        destinations = (
+            (
+                "create",
+                "Create Vault",
+                "Vault creation will be connected in GUI Stage 3. This screen is "
+                "a navigation placeholder; no vault is created from it.",
+            ),
+            (
+                "unlock",
+                "Unlock Vault",
+                "Password authentication will be connected in GUI Stage 4. No "
+                "password is requested or stored by this foundation screen.",
+            ),
+            (
+                "manager",
+                "Vault Manager",
+                "Mounting, locking, and vault management will be connected in "
+                "later GUI stages.",
+            ),
+            (
+                "settings",
+                "Settings",
+                "Application preferences and security options will be added in "
+                "a later GUI stage.",
+            ),
+        )
+        for key, title, description in destinations:
+            page = PlaceholderPage(
+                title, description, lambda: self.navigate_to("dashboard")
+            )
+            self._add_page(key, page)
+
+    def _add_page(self, key: str, page: QWidget) -> None:
+        self._pages[key] = page
+        self.page_stack.addWidget(page)
+
+    def _show_page(self, key: str) -> None:
+        self._current_key = key
+        self.page_stack.setCurrentWidget(self._pages[key])
+
+    def _on_navigation_changed(self, row: int) -> None:
+        item = self.sidebar.item(row)
+        if item is None:
+            return
+        key = item.data(Qt.ItemDataRole.UserRole)
+        if key in self._pages:
+            self._show_page(key)
+
+    def navigate_to(self, key: str) -> None:
+        """Navigate to a foundation page by its stable navigation key."""
+        if key not in self._rows:
+            raise KeyError(key)
+        row = self._rows[key]
+        if self.sidebar.currentRow() == row:
+            self._show_page(key)
+        else:
+            self.sidebar.setCurrentRow(row)

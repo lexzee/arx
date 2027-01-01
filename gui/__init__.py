@@ -1,0 +1,1 @@
+"""LEXZEE VAULT desktop application."""
