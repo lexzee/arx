@@ -142,7 +142,9 @@ transaction locking while keeping mount-only state explicitly process-local.
   spawned Python processes, and verifies that concurrent creators preserve
   both metadata updates. It does not require a WinFsp mount; run it on Windows
   to exercise `msvcrt.locking`, and use `-KeepArtifacts` to retain the encrypted
-  test vault for diagnosis.
+  test vault for diagnosis. `-Mount` and `-VaultObjects` are accepted only for
+  compatibility with earlier harness command lines; they do not select a target
+  and produce a warning because Stage 4 always uses its disposable vault.
 - This stage serializes metadata transactions on local vault storage. It does
   not provide a distributed lock, a shared cross-process namespace, a shared
   open-handle registry, or coordinated write buffers. Independent writable
@@ -246,6 +248,8 @@ transaction locking while keeping mount-only state explicitly process-local.
    powershell -ExecutionPolicy Bypass -File .\tests\manual_stage4.ps1
    ```
    Add `-KeepArtifacts` to retain its disposable encrypted vault for diagnosis.
+   If reusing the earlier `-Mount`/`-VaultObjects` arguments, the harness warns
+   that they are compatibility-only; omit them for the direct-process test.
 6. Unmount and remount; confirm rename/delete results and logical identities
    persist. Use the extended-API harness for open-handle cases: legacy
    `MoveFile`/`File.Delete` calls can be rejected by Windows even when the

@@ -49,3 +49,14 @@ def test_embedded_python_compiles_and_wrapper_has_artifact_cleanup():
     assert "[System.IO.File]::WriteAllText(" in script
     assert "Remove-Item -LiteralPath $helperRoot" in script
     assert "--keep-artifacts" in script
+
+
+def test_harness_accepts_common_mount_parameters_with_explicit_scope():
+    script = read_script()
+
+    assert '[string]$Mount = "V:"' in script
+    assert r'[string]$VaultObjects = ".\Vault\objects"' in script
+    assert '$PSBoundParameters.ContainsKey("Mount")' in script
+    assert '$PSBoundParameters.ContainsKey("VaultObjects")' in script
+    assert "Write-Warning" in script
+    assert "are not used" in script

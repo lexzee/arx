@@ -1,10 +1,18 @@
 [CmdletBinding()]
 param(
+    [string]$Mount = "V:",
+    [string]$VaultObjects = ".\Vault\objects",
     [string]$Python = "python",
     [switch]$KeepArtifacts
 )
 
 $ErrorActionPreference = "Stop"
+
+# Accept the earlier harnesses' parameters so shared command lines do not fail
+# parameter binding.  They do not select a target for this direct-Vault test.
+if ($PSBoundParameters.ContainsKey("Mount") -or $PSBoundParameters.ContainsKey("VaultObjects")) {
+    Write-Warning "Stage 4 uses a disposable direct-Vault fixture. -Mount and -VaultObjects are accepted for compatibility with earlier harnesses and are not used."
+}
 
 # Stage 4 tests direct Vault callers in independent Python processes.  This
 # harness does not mount a filesystem or claim shared cross-process mount
