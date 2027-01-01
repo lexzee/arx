@@ -1,10 +1,13 @@
-"""Dashboard foundation screen with an explicit empty vault state."""
+"""Dashboard with persistent vault registration and current location status."""
 from PySide6.QtCore import Signal, Qt
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QListWidget,
+    QListWidgetItem,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -12,48 +15,93 @@ from PySide6.QtWidgets import (
 
 from gui.resources import resource_path
 from gui.widgets.status_indicator import StatusIndicator
+from gui.widgets.vault_card import VaultCard
 
 
 class DashboardPage(QWidget):
-    """Display foundation information without registering or opening vaults."""
+    """Display registered vaults without authenticating or mounting them."""
 
     create_requested = Signal()
     unlock_requested = Signal()
+    add_requested = Signal()
+    refresh_requested = Signal()
+    remove_requested = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("dashboardPage")
+        self.entries = []
         layout = QVBoxLayout(self)
         layout.setContentsMargins(34, 30, 34, 30)
-        layout.setSpacing(24)
+        layout.setSpacing(20)
 
         header = QHBoxLayout()
         titles = QVBoxLayout()
         titles.setSpacing(4)
         title = QLabel("Dashboard")
         title.setObjectName("pageTitle")
-        subtitle = QLabel("Your encrypted storage at a glance")
+        subtitle = QLabel("Registered vaults and their current status")
         subtitle.setObjectName("pageSubtitle")
         titles.addWidget(title)
         titles.addWidget(subtitle)
         header.addLayout(titles, 1)
+        self.status_indicator = StatusIndicator("Registry ready", "ready")
         header.addWidget(
-            StatusIndicator("GUI ready", "ready"), 0, Qt.AlignmentFlag.AlignTop
+            self.status_indicator, 0, Qt.AlignmentFlag.AlignTop
         )
         layout.addLayout(header)
 
+        self.error_label = QLabel()
+        self.error_label.setObjectName("errorLabel")
+        self.error_label.setWordWrap(True)
+        self.error_label.hide()
+        layout.addWidget(self.error_label)
+
         summary = QHBoxLayout()
         summary.setSpacing(16)
-        summary.addWidget(self._summary_card("VAULTS", "0", "Registered vaults"))
-        summary.addWidget(self._summary_card("FILESYSTEM", "WinFsp", "Not mounted"))
-        summary.addWidget(
-            self._summary_card("SECURITY", "AES-256-GCM", "Storage protected")
+        vault_card, self.vault_count_value = self._summary_card(
+            "VAULTS", "0", "Registered vaults"
         )
+        summary.addWidget(vault_card)
+        filesystem_card, _ = self._summary_card(
+            "FILESYSTEM", "WinFsp", "Not mounted"
+        )
+        summary.addWidget(filesystem_card)
+        security_card, _ = self._summary_card(
+            "SECURITY", "AES-256-GCM", "Storage protected"
+        )
+        summary.addWidget(security_card)
         layout.addLayout(summary)
 
-        empty = QFrame()
-        empty.setObjectName("emptyState")
-        empty_layout = QVBoxLayout(empty)
+        list_header = QHBoxLayout()
+        list_title = QLabel("Registered vaults")
+        list_title.setObjectName("sectionTitle")
+        list_header.addWidget(list_title, 1)
+        self.refresh_button = QPushButton("Refresh")
+        self.refresh_button.setObjectName("secondaryButton")
+        self.refresh_button.clicked.connect(
+            lambda _checked=False: self.refresh_requested.emit()
+        )
+        list_header.addWidget(self.refresh_button)
+        self.add_button = QPushButton("Add vault")
+        self.add_button.setObjectName("primaryButton")
+        self.add_button.clicked.connect(
+            lambda _checked=False: self.add_requested.emit()
+        )
+        list_header.addWidget(self.add_button)
+        layout.addLayout(list_header)
+
+        self.vault_list = QListWidget()
+        self.vault_list.setObjectName("vaultList")
+        self.vault_list.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.vault_list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.vault_list.setSpacing(10)
+        self.vault_list.hide()
+        layout.addWidget(self.vault_list, 1)
+
+        self.empty_state = QFrame()
+        self.empty_state.setObjectName("emptyState")
+        empty_layout = QVBoxLayout(self.empty_state)
         empty_layout.setContentsMargins(32, 34, 32, 34)
         empty_layout.setSpacing(14)
 
@@ -73,8 +121,8 @@ class DashboardPage(QWidget):
         empty_layout.addWidget(empty_title)
 
         empty_description = QLabel(
-            "Your vaults will appear here. Registration and vault operations "
-            "are added in the next GUI stages."
+            "Add an existing vault folder to see its location and status here. "
+            "Creation and unlocking remain in later GUI stages."
         )
         empty_description.setObjectName("emptyDescription")
         empty_description.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -84,8 +132,14 @@ class DashboardPage(QWidget):
         actions = QHBoxLayout()
         actions.setSpacing(12)
         actions.addStretch()
+        self.empty_add_button = QPushButton("Add vault")
+        self.empty_add_button.setObjectName("primaryButton")
+        self.empty_add_button.clicked.connect(
+            lambda _checked=False: self.add_requested.emit()
+        )
+        actions.addWidget(self.empty_add_button)
         self.create_button = QPushButton("Create vault")
-        self.create_button.setObjectName("primaryButton")
+        self.create_button.setObjectName("secondaryButton")
         self.create_button.clicked.connect(
             lambda _checked=False: self.create_requested.emit()
         )
@@ -98,7 +152,7 @@ class DashboardPage(QWidget):
         actions.addWidget(self.unlock_button)
         actions.addStretch()
         empty_layout.addLayout(actions)
-        layout.addWidget(empty, 1)
+        layout.addWidget(self.empty_state, 1)
 
         footer = QLabel("Encrypted storage  ·  Protected  ·  Local vault engine")
         footer.setObjectName("footerNote")
@@ -106,7 +160,7 @@ class DashboardPage(QWidget):
         layout.addWidget(footer)
 
     @staticmethod
-    def _summary_card(title_text: str, value_text: str, note_text: str) -> QFrame:
+    def _summary_card(title_text: str, value_text: str, note_text: str):
         card = QFrame()
         card.setObjectName("summaryCard")
         card.setMinimumHeight(116)
@@ -124,4 +178,36 @@ class DashboardPage(QWidget):
         layout.addWidget(value)
         layout.addWidget(note)
         layout.addStretch()
-        return card
+        return card, value
+
+    def set_entries(self, entries, error: str | None = None) -> None:
+        """Refresh cards and summary values from current registry entries."""
+        self.entries = list(entries)
+        self.vault_count_value.setText(str(len(self.entries)))
+        self.vault_list.clear()
+        for entry in self.entries:
+            item = QListWidgetItem()
+            card = VaultCard(entry)
+            card.remove_requested.connect(self.remove_requested.emit)
+            item.setSizeHint(card.sizeHint())
+            self.vault_list.addItem(item)
+            self.vault_list.setItemWidget(item, card)
+
+        has_entries = bool(self.entries)
+        self.vault_list.setVisible(has_entries)
+        self.empty_state.setVisible(not has_entries)
+        if not self.entries:
+            self.status_indicator.set_status("Registry ready", "ready")
+        elif all(entry.status == "ready" for entry in self.entries):
+            self.status_indicator.set_status(
+                f"{len(self.entries)} ready", "ready"
+            )
+        else:
+            self.status_indicator.set_status("Attention required", "locked")
+
+        if error:
+            self.error_label.setText(error)
+            self.error_label.show()
+        else:
+            self.error_label.clear()
+            self.error_label.hide()

@@ -168,3 +168,69 @@ QLabel#statusText {
     color: #cbd5e1;
     font-size: 12px;
 }
+
+QLabel#sectionTitle {
+    color: #e2e8f0;
+    font-size: 16px;
+    font-weight: bold;
+}
+
+QListWidget#vaultList {
+    background-color: transparent;
+    border: none;
+    outline: none;
+}
+
+QListWidget#vaultList::item {
+    padding: 0;
+    margin: 0 0 10px 0;
+}
+
+QWidget#vaultCard {
+    background-color: #111c2e;
+    border: 1px solid #1e293b;
+    border-radius: 12px;
+}
+
+QLabel#vaultName {
+    color: #f8fafc;
+    font-size: 16px;
+    font-weight: bold;
+}
+
+QLabel#vaultPath,
+QLabel#vaultDetail {
+    color: #94a3b8;
+    font-size: 12px;
+}
+
+QLabel#errorLabel {
+    background-color: #3b1820;
+    border: 1px solid #7f1d1d;
+    border-radius: 8px;
+    color: #fecaca;
+    padding: 10px;
+}
+
+QPushButton#dangerButton {
+    background-color: #3b1820;
+    border: 1px solid #7f1d1d;
+    color: #fecaca;
+}
+
+QPushButton#dangerButton:hover {
+    background-color: #5b2130;
+    border-color: #b91c1c;
+}
+
+QFrame#statusDot[status="missing"] {
+    background-color: #fbbf24;
+}
+
+QFrame#statusDot[status="inaccessible"] {
+    background-color: #fb923c;
+}
+
+QFrame#statusDot[status="invalid"] {
+    background-color: #f87171;
+}

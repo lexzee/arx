@@ -22,6 +22,23 @@ transaction locking while keeping mount-only state explicitly process-local.
   checks the entry point and packaged resources without requiring Qt. On hosts
   without Qt native libraries, the Qt test module is skipped explicitly.
 
+## GUI Stage 2 — Vault Registry and Dashboard
+
+- Add an existing vault folder through the dashboard folder picker. The registry
+  persists absolute paths in a versioned JSON file under the platform user
+  configuration directory; it never stores passwords, data keys, or encrypted
+  key material.
+- Dashboard cards show each vault name, full path, and current filesystem
+  status. `Ready`, `Missing`, `Inaccessible`, and `Invalid` states are refreshed
+  from disk without decrypting metadata or reading vault contents.
+- Registration validates the existing `vault.key`, `vault.id`, `metadata.enc`,
+  and `objects` structure. Duplicate and invalid registrations are rejected.
+- Removing a vault removes only its registry entry after confirmation; vault
+  files are never deleted by the GUI registry.
+- Creation, authentication, mounting, and settings remain later-stage
+  placeholders. Registry tests cover persistence, validation, removal, missing
+  and inaccessible paths, and dashboard status updates.
+
 ## Rename, replacement, and handle identity
 
 - A logical vault entry has an identity separate from its encrypted object ID.

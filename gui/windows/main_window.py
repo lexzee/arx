@@ -1,13 +1,17 @@
-"""Main desktop window, sidebar navigation, and foundation placeholders."""
+"""Main desktop window, sidebar navigation, and vault registry dashboard."""
+from pathlib import Path
+
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMessageBox,
     QPushButton,
     QStackedWidget,
     QVBoxLayout,
@@ -15,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from gui.resources import resource_path
+from gui.services.vault_registry import VaultRegistry, VaultRegistryError
 from gui.windows.dashboard import DashboardPage
 
 
@@ -52,7 +57,7 @@ class PlaceholderPage(QWidget):
 
 
 class MainWindow(QMainWindow):
-    """Application shell with a dark sidebar and stacked foundation pages."""
+    """Application shell with sidebar navigation and a vault registry dashboard."""
 
     _NAVIGATION = (
         ("dashboard", "Dashboard"),
@@ -62,7 +67,7 @@ class MainWindow(QMainWindow):
         ("settings", "Settings"),
     )
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, registry=None):
         super().__init__(parent)
         self.setObjectName("mainWindow")
         self.setWindowTitle("LEXZEE VAULT - Encrypted storage")
@@ -73,6 +78,12 @@ class MainWindow(QMainWindow):
         self._pages = {}
         self._rows = {}
         self._current_key = "dashboard"
+        self.registry = registry if registry is not None else VaultRegistry()
+        self.registry_error = None
+        try:
+            self.registry.load()
+        except VaultRegistryError as exc:
+            self.registry_error = str(exc)
 
         central = QWidget()
         central.setObjectName("centralWidget")
@@ -115,6 +126,7 @@ class MainWindow(QMainWindow):
         self._build_pages()
         self.sidebar.currentRowChanged.connect(self._on_navigation_changed)
         self.sidebar.setCurrentRow(0)
+        self.refresh_dashboard()
 
     @property
     def current_page_key(self) -> str:
@@ -175,6 +187,9 @@ class MainWindow(QMainWindow):
         self._add_page("dashboard", self.dashboard)
         self.dashboard.create_requested.connect(lambda: self.navigate_to("create"))
         self.dashboard.unlock_requested.connect(lambda: self.navigate_to("unlock"))
+        self.dashboard.add_requested.connect(self._add_vault)
+        self.dashboard.refresh_requested.connect(self._reload_registry)
+        self.dashboard.remove_requested.connect(self._remove_vault)
 
         destinations = (
             (
@@ -207,6 +222,55 @@ class MainWindow(QMainWindow):
                 title, description, lambda: self.navigate_to("dashboard")
             )
             self._add_page(key, page)
+
+    def _add_vault(self) -> None:
+        selected = QFileDialog.getExistingDirectory(
+            self, "Register existing vault", str(Path.home())
+        )
+        if not selected:
+            return
+        try:
+            self.registry.add(selected)
+        except VaultRegistryError as exc:
+            QMessageBox.warning(self, "Unable to register vault", str(exc))
+            return
+        self.registry_error = None
+        self.refresh_dashboard()
+
+    def _remove_vault(self, path: str) -> None:
+        answer = QMessageBox.question(
+            self,
+            "Remove registered vault",
+            f"Remove {path} from the registry?\nVault files will not be deleted.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.registry.remove(path)
+        except VaultRegistryError as exc:
+            QMessageBox.warning(self, "Unable to remove vault", str(exc))
+            return
+        self.registry_error = None
+        self.refresh_dashboard()
+
+    def _reload_registry(self) -> None:
+        try:
+            self.registry.load()
+            self.registry_error = None
+        except VaultRegistryError as exc:
+            self.registry_error = str(exc)
+        self.refresh_dashboard()
+
+    def refresh_dashboard(self) -> None:
+        error = self.registry_error
+        try:
+            entries = self.registry.entries()
+        except VaultRegistryError as exc:
+            entries = []
+            error = str(exc)
+        self.dashboard.set_entries(entries, error)
 
     def _add_page(self, key: str, page: QWidget) -> None:
         self._pages[key] = page
