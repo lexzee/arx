@@ -34,11 +34,15 @@ delete support from milestone 2.
   objects that are no longer referenced by the live namespace, an open state,
   or a peer mount in the same process. If a peer has retained objects,
   mount-time orphan collection is deferred rather than risking its handles.
+- A successful Windows `unlink` is not treated as proof that the name is gone:
+  delete-pending files can remain listed until their last handle closes. The
+  adapter verifies the directory entry and retains the pending marker when it
+  is still listed, allowing a later retry instead of forgetting the object.
 - Debug mounts additionally emit `ARX:object-delete` records for pending
   generations. They distinguish open-handle, live-namespace, open-state, and
   peer-reference guards from the actual `unlink` result, including the Windows
-  error code when deletion is denied. These records are diagnostic only and do
-  not change reclamation policy.
+  error code when deletion is denied and a `delete-pending` result when the
+  name remains listed. These records are diagnostic only.
 - Metadata writes continue to use the authenticated temporary-file + atomic
   replacement path. No plaintext staging files are created.
 

@@ -6,6 +6,7 @@ and decrypts only the AES-GCM chunks requested by Windows.
 from __future__ import annotations
 
 import hashlib
+import os
 import struct
 import threading
 import uuid
@@ -976,11 +977,12 @@ class ARXOperations(BaseFileSystemOperations):
         except ValueError:
             self._trace_object_deletion(object_id, "invalid-object-id")
             return
+        object_path = self.vault.objects_path / object_id
         try:
-            (self.vault.objects_path / object_id).unlink(missing_ok=True)
+            object_path.unlink(missing_ok=True)
         except OSError as exc:
             # Windows can transiently deny deletion while another thread has
-            # the object open.  Keep it pending for a later close or mount.
+            # the object open.  Keep it pending for a later retry.
             self._trace_object_deletion(
                 object_id,
                 "unlink-error",
@@ -989,6 +991,32 @@ class ARXOperations(BaseFileSystemOperations):
                 error=str(exc),
             )
             return
+
+        try:
+            # DeleteFile can report success while leaving a delete-pending
+            # name visible until the last handle closes.  Enumerate on
+            # Windows even when exists() hides that state; elsewhere only
+            # inspect the directory if unlink left a name behind.
+            if os.name == "nt" or object_path.exists():
+                with os.scandir(object_path.parent) as entries:
+                    still_listed = any(
+                        entry.name == object_id for entry in entries
+                    )
+            else:
+                still_listed = False
+        except OSError as exc:
+            self._trace_object_deletion(
+                object_id,
+                "verification-error",
+                errno=exc.errno,
+                winerror=getattr(exc, "winerror", None),
+                error=str(exc),
+            )
+            return
+        if still_listed:
+            self._trace_object_deletion(object_id, "delete-pending")
+            return
+
         self._pending_object_deletions.discard(object_id)
         self._trace_object_deletion(object_id, "unlinked")
 

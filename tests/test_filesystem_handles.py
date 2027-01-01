@@ -351,6 +351,38 @@ def test_debug_trace_reports_pending_object_unlink_error(
     assert initial_object in ops._pending_object_deletions
 
 
+def test_pending_object_is_retained_while_name_is_listed(
+    tmp_path, monkeypatch, capsys
+):
+    from pathlib import Path
+
+    from app.filesystem import _trace_winfsp_callbacks
+
+    ops, vault, _key = make_operations(tmp_path)
+    _trace_winfsp_callbacks(ops)
+    context = ops.create(
+        "\\source.txt", 0, ACCESS, ARCHIVE, None, 0
+    )
+    initial_object = context.node.object_id
+    ops.write(context, b"source", 0, False, False)
+    ops.flush(context)
+    object_path = vault.objects_path / initial_object
+
+    # Model DeleteFile succeeding while Windows keeps a delete-pending name
+    # visible until another handle closes.
+    monkeypatch.setattr(Path, "unlink", lambda *args, **kwargs: None)
+    ops.cleanup(context, "\\source.txt", 0)
+    ops.close(context)
+
+    trace = capsys.readouterr().err
+    assert object_path.exists()
+    assert initial_object in ops._pending_object_deletions
+    assert (
+        f"ARX:object-delete object={initial_object} reason=delete-pending"
+        in trace
+    )
+
+
 def test_debug_interop_trace_preserves_open_identity(tmp_path, monkeypatch, capsys):
     from cffi import FFI
 
