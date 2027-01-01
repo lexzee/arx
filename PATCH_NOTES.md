@@ -137,6 +137,12 @@ transaction locking while keeping mount-only state explicitly process-local.
 - `tests/test_vault_locking.py` verifies exclusion between spawned processes
   and preserves concurrent metadata creations. Run it on Windows as well as
   Linux; the lock uses `fcntl.flock` on POSIX and `msvcrt.locking` on Windows.
+- `tests/manual_stage4.ps1` is a self-contained direct-`Vault` harness. It
+  creates a disposable vault, checks nested reentrant exclusion between
+  spawned Python processes, and verifies that concurrent creators preserve
+  both metadata updates. It does not require a WinFsp mount; run it on Windows
+  to exercise `msvcrt.locking`, and use `-KeepArtifacts` to retain the encrypted
+  test vault for diagnosis.
 - This stage serializes metadata transactions on local vault storage. It does
   not provide a distributed lock, a shared cross-process namespace, a shared
   open-handle registry, or coordinated write buffers. Independent writable
@@ -235,6 +241,11 @@ transaction locking while keeping mount-only state explicitly process-local.
    retries for Windows delete-pending objects. The Stage 3F harness validates
    node-level SetDelete, cancellation, explicit POSIX deletion, delete-on-close,
    and existing-file Cleanup/Close behavior through the actual Windows driver.
+   Run the Stage 4 direct-process harness separately; it does not need a mount:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\tests\manual_stage4.ps1
+   ```
+   Add `-KeepArtifacts` to retain its disposable encrypted vault for diagnosis.
 6. Unmount and remount; confirm rename/delete results and logical identities
    persist. Use the extended-API harness for open-handle cases: legacy
    `MoveFile`/`File.Delete` calls can be rejected by Windows even when the
