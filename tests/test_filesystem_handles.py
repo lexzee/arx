@@ -815,6 +815,30 @@ def test_vault_instances_serialize_metadata_read_modify_write(
     }
 
 
+def test_peer_replacement_preserves_old_handle_and_object_lifetime(tmp_path):
+    ops, vault, data_key = make_operations(tmp_path)
+    source = create_file(ops, "source.txt", b"source")
+    old_handle = create_file(ops, "target.txt", b"destination")
+    old_object = old_handle.node.object_id
+    object_path = vault.objects_path / old_object
+    peer = ARXOperations(Vault(vault.path), data_key)
+    peer_old_handle = peer.open("\\target.txt", 0, ACCESS)
+
+    ops.rename(source, "\\source.txt", "\\target.txt", True)
+
+    assert not old_handle.node.attached
+    assert read_all(peer, peer_old_handle) == b"destination"
+    with pytest.raises(NTStatusAccessDenied):
+        peer.write(peer_old_handle, b"stale", 0, False, False)
+    ops.flush(old_handle)
+    assert vault.read_file_bytes("target.txt", data_key) == b"source"
+
+    ops.close(old_handle)
+    assert object_path.exists()
+    ops.close(peer_old_handle)
+    assert not object_path.exists()
+
+
 def test_peer_mounts_serialize_concurrent_namespace_changes(tmp_path):
     first, vault, data_key = make_operations(tmp_path)
     second = ARXOperations(Vault(vault.path), data_key)
