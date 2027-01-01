@@ -41,7 +41,8 @@ if importlib.util.find_spec("winfspy") is None:
         INVALID_FILE_ATTRIBUTES=-1,
     )
     winfspy.CREATE_FILE_CREATE_OPTIONS = types.SimpleNamespace(
-        FILE_DIRECTORY_FILE=0x1
+        FILE_DIRECTORY_FILE=0x1,
+        FILE_DELETE_ON_CLOSE=0x1000,
     )
     sys.modules["winfspy"] = winfspy
     sys.modules["winfspy.plumbing"] = types.ModuleType("winfspy.plumbing")
@@ -65,12 +66,18 @@ if importlib.util.find_spec("winfspy") is None:
 
 
 from app.crypto import encrypt_metadata, generate_data_key
-from app.filesystem import ARXOperations, NTStatusObjectNameNotFound
+from app.filesystem import (
+    ARXOperations,
+    NTStatusAccessDenied,
+    NTStatusDirectoryNotEmpty,
+    NTStatusObjectNameNotFound,
+)
 from app.vault import Vault
 
 
 ACCESS = 0xC0000000  # GENERIC_READ | GENERIC_WRITE
 ARCHIVE = 0x20
+DELETE_ON_CLOSE = 0x00001000
 
 
 def make_operations(tmp_path):
@@ -577,3 +584,146 @@ def test_peer_mount_does_not_collect_an_open_handles_object(tmp_path):
 
     ops.close(destination)
     assert not object_path.exists()
+
+
+def test_set_delete_waits_for_last_cleanup_and_retains_objects(tmp_path):
+    ops, _vault, _key = make_operations(tmp_path)
+    first = create_file(ops, "delete.txt", b"contents")
+    second = ops.open("\\delete.txt", 0, ACCESS)
+    object_path = tmp_path / "vault" / "objects" / first.node.object_id
+
+    ops.set_delete(first, "\\delete.txt", True)
+    assert first.node.delete_requested
+    ops.cleanup(first, "\\delete.txt", 0)
+
+    # SetDelete without FspCleanupDelete is completed by the last local
+    # cleanup, not by the first handle that happens to clean up.
+    assert first.node.attached
+    assert read_all(ops, second) == b"contents"
+    ops.cleanup(second, "\\delete.txt", 0)
+    assert not first.node.attached
+    assert read_all(ops, first) == b"contents"
+    assert read_all(ops, second) == b"contents"
+    assert object_path.exists()
+
+    ops.close(first)
+    assert object_path.exists()
+    ops.close(second)
+    assert not object_path.exists()
+    with pytest.raises(NTStatusObjectNameNotFound):
+        ops.open("\\delete.txt", 0, ACCESS)
+
+
+def test_set_delete_false_cancels_a_pending_request(tmp_path):
+    ops, _vault, _key = make_operations(tmp_path)
+    context = create_file(ops, "keep.txt", b"contents")
+
+    ops.set_delete(context, "\\keep.txt", True)
+    with pytest.raises(NTStatusAccessDenied):
+        ops.open("\\keep.txt", 0, ACCESS)
+    ops.set_delete(context, "\\keep.txt", False)
+    ops.cleanup(context, "\\keep.txt", 0)
+    ops.cleanup(context, "\\keep.txt", 1)
+
+    assert context.node.attached
+    assert read_all(ops, ops.open("\\keep.txt", 0, ACCESS)) == b"contents"
+    ops.close(context)
+
+
+def test_create_delete_on_close_without_cleanup_delete_flag(tmp_path):
+    ops, vault, _key = make_operations(tmp_path)
+    context = ops.create(
+        "\\temporary.txt", DELETE_ON_CLOSE, ACCESS, ARCHIVE, None, 0
+    )
+    ops.write(context, b"temporary", 0, False, False)
+
+    # FILE_DELETE_ON_CLOSE must not depend on WinFsp adding FspCleanupDelete.
+    ops.cleanup(context, "\\temporary.txt", 0)
+    assert not context.node.attached
+    assert any(vault.objects_path.iterdir())
+
+    ops.close(context)
+    assert not any(vault.objects_path.iterdir())
+    with pytest.raises(NTStatusObjectNameNotFound):
+        ops.open("\\temporary.txt", 0, ACCESS)
+
+
+def test_open_delete_on_close_finishes_at_last_close(tmp_path):
+    ops, _vault, _key = make_operations(tmp_path)
+    first = create_file(ops, "shared.txt", b"contents")
+    second = ops.open("\\shared.txt", 0, ACCESS)
+    deleting = ops.open("\\shared.txt", DELETE_ON_CLOSE, ACCESS)
+    object_path = tmp_path / "vault" / "objects" / first.node.object_id
+
+    ops.cleanup(first, "\\shared.txt", 0)
+    ops.cleanup(second, "\\shared.txt", 0)
+    assert first.node.attached
+
+    # The deleting handle may close without a delete flag reaching Cleanup.
+    ops.close(deleting)
+    assert not first.node.attached
+    assert read_all(ops, first) == b"contents"
+    assert read_all(ops, second) == b"contents"
+    assert object_path.exists()
+
+    ops.close(first)
+    assert object_path.exists()
+    ops.close(second)
+    assert not object_path.exists()
+
+
+def test_stale_delete_request_does_not_mark_replacement(tmp_path):
+    ops, _vault, _key = make_operations(tmp_path)
+    source = create_file(ops, "source.txt", b"source")
+    destination = create_file(ops, "target.txt", b"destination")
+    old_destination = ops.open("\\target.txt", 0, ACCESS)
+    ops.rename(source, "\\source.txt", "\\target.txt", True)
+
+    ops.set_delete(old_destination, "\\target.txt", True)
+    ops.cleanup(old_destination, "\\target.txt", 1)
+
+    assert source.node.attached
+    assert read_all(ops, ops.open("\\target.txt", 0, ACCESS)) == b"source"
+    ops.close(old_destination)
+
+
+def test_delete_on_close_follows_rename(tmp_path):
+    ops, vault, _key = make_operations(tmp_path)
+    context = ops.create(
+        "\\old.txt", DELETE_ON_CLOSE, ACCESS, ARCHIVE, None, 0
+    )
+    ops.write(context, b"contents", 0, False, False)
+    ops.rename(context, "\\old.txt", "\\new.txt", False)
+
+    assert context.node.delete_requested
+    ops.cleanup(context, "\\new.txt", 0)
+    assert not context.node.attached
+    with pytest.raises(NTStatusObjectNameNotFound):
+        ops.open("\\new.txt", 0, ACCESS)
+    ops.close(context)
+    assert not any(vault.objects_path.iterdir())
+
+
+def test_empty_directory_delete_on_close(tmp_path):
+    ops, vault, _key = make_operations(tmp_path)
+    context = ops.create(
+        "\\empty", 1 | DELETE_ON_CLOSE, ACCESS, 0x10, None, 0
+    )
+
+    ops.cleanup(context, "\\empty", 0)
+    assert not context.node.attached
+    ops.close(context)
+    assert vault._load_metadata(_key)["directories"] == []
+
+
+def test_set_delete_rejects_non_empty_directory(tmp_path):
+    ops, _vault, _key = make_operations(tmp_path)
+    directory = create_directory(ops, "folder")
+    child = create_file(ops, "folder/child.txt", b"contents")
+
+    with pytest.raises(NTStatusDirectoryNotEmpty):
+        ops.set_delete(directory, "\\folder", True)
+    assert not directory.node.delete_requested
+
+    ops.close(child)
+    ops.close(directory)
