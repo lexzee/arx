@@ -585,6 +585,11 @@ class Vault:
 
             if is_directory and new_key.startswith(old_key + "/"):
                 raise VaultError("A directory cannot be moved into itself")
+            if old_key != new_key and (
+                old_key.startswith(new_key + "/")
+                or new_key.startswith(old_key + "/")
+            ):
+                raise VaultError("Source and destination paths cannot overlap")
 
             self._assert_parent_directory(metadata, new_name)
 
@@ -600,28 +605,25 @@ class Vault:
             if replacements:
                 if not replace_existing:
                     raise VaultError(f"Destination already exists: {new_name}")
-                source_is_file = any(
-                    vault_name_collision_key(n) == old_key for n in objects
-                )
                 dest_exact = next(
                     (n for n in replacements
                      if vault_name_collision_key(n) == new_key),
                     None,
                 )
                 dest_is_file = dest_exact is not None and dest_exact in objects
-                if source_is_file:
+                dest_is_directory = (
+                    dest_exact is not None and dest_exact in directories
+                ) or any(
+                    vault_name_collision_key(n).startswith(new_key + "/")
+                    and vault_name_collision_key(n) not in moving_keys
+                    for n in all_names
+                )
+                if not is_directory:
                     if not dest_is_file or len(replacements) != 1:
                         raise VaultError("A file can only replace an existing file")
-                elif (
-                    dest_is_file
-                    or len(replacements) != 1
-                    or any(
-                        vault_name_collision_key(n).startswith(new_key + "/")
-                        for n in all_names
-                    )
-                ):
+                elif dest_is_file or not dest_is_directory:
                     raise VaultError(
-                        "Destination directory is not empty or has a different type"
+                        "A directory can only replace an existing directory"
                     )
 
                 for item in replacements:
@@ -631,10 +633,20 @@ class Vault:
                             value if isinstance(value, str) else value["id"]
                         )
                         displaced_ids.append(validate_object_id(object_id))
-                    directories[:] = [d for d in directories if d != item]
-                    for info_name in list(file_info):
-                        if vault_name_collision_key(info_name) == vault_name_collision_key(item):
-                            file_info.pop(info_name, None)
+                    item_key = vault_name_collision_key(item)
+                    directories[:] = [
+                        d for d in directories
+                        if vault_name_collision_key(d) != item_key
+                    ]
+
+                # Remove metadata for the whole displaced directory subtree,
+                # including implicit parent records not present in `directories`.
+                for info_name in list(file_info):
+                    if (
+                        in_subtree(info_name, new_key)
+                        and vault_name_collision_key(info_name) not in moving_keys
+                    ):
+                        file_info.pop(info_name, None)
 
             # file_info can contain implicit parent directories which are not
             # themselves present in objects/directories.  Move those records

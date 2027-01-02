@@ -1,0 +1,344 @@
+QMainWindow#mainWindow,
+QWidget#centralWidget,
+QWidget#contentArea {
+    background-color: #0b1220;
+    color: #e2e8f0;
+}
+
+QFrame#sidebarContainer {
+    background-color: #0f172a;
+    border-right: 1px solid #1e293b;
+}
+
+QLabel#brandTitle {
+    color: #f8fafc;
+    font-size: 18px;
+    font-weight: bold;
+    letter-spacing: 1px;
+}
+
+QLabel#brandSubtitle,
+QLabel#pageSubtitle,
+QLabel#cardNote,
+QLabel#placeholderDescription,
+QLabel#footerNote {
+    color: #94a3b8;
+    font-size: 12px;
+}
+
+QLabel#brandIcon {
+    background-color: #111c2e;
+    border: 1px solid #164e63;
+    border-radius: 10px;
+}
+
+QLabel#sidebarSection {
+    color: #64748b;
+    font-size: 10px;
+    font-weight: bold;
+    letter-spacing: 1px;
+}
+
+QListWidget#sidebar {
+    background-color: transparent;
+    border: none;
+    outline: none;
+}
+
+QListWidget#sidebar::item {
+    color: #94a3b8;
+    padding: 12px 14px;
+    margin: 2px 8px;
+    border-radius: 8px;
+}
+
+QListWidget#sidebar::item:hover {
+    background-color: #162338;
+    color: #e2e8f0;
+}
+
+QListWidget#sidebar::item:selected {
+    background-color: #123b4a;
+    color: #67e8f9;
+}
+
+QStackedWidget#pageStack {
+    background-color: transparent;
+    border: none;
+}
+
+QLabel#pageTitle {
+    color: #f8fafc;
+    font-size: 28px;
+    font-weight: bold;
+}
+
+QLabel#cardTitle {
+    color: #94a3b8;
+    font-size: 11px;
+    font-weight: bold;
+    letter-spacing: 1px;
+}
+
+QLabel#cardValue {
+    color: #f8fafc;
+    font-size: 24px;
+    font-weight: bold;
+}
+
+QFrame#summaryCard,
+QFrame#emptyState {
+    background-color: #111c2e;
+    border: 1px solid #1e293b;
+    border-radius: 12px;
+}
+
+QFrame#emptyState {
+    background-color: #101b2d;
+}
+
+QLabel#emptyTitle {
+    color: #f8fafc;
+    font-size: 20px;
+    font-weight: bold;
+}
+
+QLabel#emptyDescription {
+    color: #94a3b8;
+    font-size: 13px;
+}
+
+QLabel#emptyIcon {
+    color: #67e8f9;
+}
+
+QPushButton {
+    background-color: #162338;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    color: #e2e8f0;
+    padding: 10px 16px;
+}
+
+QPushButton:hover {
+    background-color: #1e293b;
+    border-color: #475569;
+}
+
+QPushButton#primaryButton {
+    background-color: #0891b2;
+    border: 1px solid #22d3ee;
+    color: #f0fdfa;
+    font-weight: bold;
+}
+
+QPushButton#primaryButton:hover {
+    background-color: #06a6c4;
+    border-color: #67e8f9;
+}
+
+QPushButton#primaryButton:pressed {
+    background-color: #0e7490;
+}
+
+QPushButton#secondaryButton {
+    background-color: #162338;
+    border: 1px solid #334155;
+    color: #cbd5e1;
+}
+
+QFrame#statusDot {
+    background-color: #64748b;
+    border-radius: 4px;
+}
+
+QFrame#statusDot[status="ready"] {
+    background-color: #34d399;
+}
+
+QFrame#statusDot[status="locked"] {
+    background-color: #fbbf24;
+}
+
+QLabel#statusText {
+    color: #cbd5e1;
+    font-size: 12px;
+}
+
+QLabel#sectionTitle {
+    color: #e2e8f0;
+    font-size: 16px;
+    font-weight: bold;
+}
+
+QListWidget#vaultList {
+    background-color: transparent;
+    border: none;
+    outline: none;
+}
+
+QListWidget#vaultList::item {
+    padding: 0;
+    margin: 0 0 10px 0;
+}
+
+QListWidget#fileList {
+    background-color: #0b1220;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    color: #e2e8f0;
+    padding: 6px;
+}
+
+QListWidget#fileList::item {
+    padding: 9px;
+    border-radius: 5px;
+}
+
+QListWidget#fileList::item:selected {
+    background-color: #123b4a;
+    color: #67e8f9;
+}
+
+QPlainTextEdit#fileEditor {
+    background-color: #0b1220;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    color: #f8fafc;
+    padding: 10px;
+    selection-background-color: #0891b2;
+}
+
+QPlainTextEdit#fileEditor:focus {
+    border: 1px solid #22d3ee;
+}
+
+QWidget#vaultCard {
+    background-color: #111c2e;
+    border: 1px solid #1e293b;
+    border-radius: 12px;
+}
+
+QLabel#vaultName {
+    color: #f8fafc;
+    font-size: 16px;
+    font-weight: bold;
+}
+
+QLabel#vaultPath,
+QLabel#vaultDetail {
+    color: #94a3b8;
+    font-size: 12px;
+}
+
+QLabel#errorLabel {
+    background-color: #3b1820;
+    border: 1px solid #7f1d1d;
+    border-radius: 8px;
+    color: #fecaca;
+    padding: 10px;
+}
+
+QPushButton#dangerButton {
+    background-color: #3b1820;
+    border: 1px solid #7f1d1d;
+    color: #fecaca;
+}
+
+QPushButton#dangerButton:hover {
+    background-color: #5b2130;
+    border-color: #b91c1c;
+}
+
+QFrame#statusDot[status="missing"] {
+    background-color: #fbbf24;
+}
+
+QFrame#statusDot[status="inaccessible"] {
+    background-color: #fb923c;
+}
+
+QFrame#statusDot[status="invalid"] {
+    background-color: #f87171;
+}
+
+QFrame#formCard {
+    background-color: #111c2e;
+    border: 1px solid #1e293b;
+    border-radius: 12px;
+}
+
+QLabel#formLabel {
+    color: #cbd5e1;
+    font-size: 13px;
+    font-weight: bold;
+}
+
+QLabel#formHint {
+    color: #94a3b8;
+    font-size: 12px;
+}
+
+QLineEdit#formInput {
+    background-color: #0b1220;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    color: #f8fafc;
+    padding: 10px 12px;
+    selection-background-color: #0891b2;
+}
+
+QLineEdit#formInput:focus {
+    border: 1px solid #22d3ee;
+}
+
+QLineEdit#formInput:disabled {
+    color: #64748b;
+    background-color: #0f172a;
+}
+
+QComboBox#vaultCombo,
+QComboBox#settingsCombo,
+QComboBox#editorFormat {
+    background-color: #0b1220;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    color: #f8fafc;
+    padding: 10px 12px;
+}
+
+QComboBox#vaultCombo:focus,
+QComboBox#settingsCombo:focus,
+QComboBox#editorFormat:focus {
+    border: 1px solid #22d3ee;
+}
+
+QCheckBox#securityCheckBox {
+    color: #e2e8f0;
+    spacing: 8px;
+}
+
+QCheckBox#securityCheckBox::indicator {
+    width: 16px;
+    height: 16px;
+}
+
+QPushButton#unlockButton {
+    background-color: #162338;
+    border: 1px solid #0891b2;
+    color: #67e8f9;
+}
+
+QPushButton#unlockButton:hover {
+    background-color: #123b4a;
+}
+
+QPushButton#lockButton {
+    background-color: #3b2a18;
+    border: 1px solid #a16207;
+    color: #fde68a;
+}
+
+QPushButton#lockButton:hover {
+    background-color: #5b3a18;
+}

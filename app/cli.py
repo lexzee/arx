@@ -9,8 +9,8 @@ from .vault import Vault, VaultError
 
 def main():
     parser = argparse.ArgumentParser(
-        prog="arx",
-        description="Encrypted Vault",
+        prog="arx-cli",
+        description="ARX - Encrypted virtual vault filesystem",
     )
 
     commands = parser.add_subparsers(dest="command", required=True)

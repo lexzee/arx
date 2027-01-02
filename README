@@ -1,1 +1,80 @@
-Test one 
+# ARX
+
+Encrypted virtual vault filesystem and a PySide6 desktop application.
+
+## Development
+
+Python 3.11 or newer is required.
+
+```bash
+python -m pip install -e .
+arx-gui
+# or
+arx-cli --help
+```
+
+The original `arx` command remains available as a CLI alias.
+
+Run the regression suite with:
+
+```bash
+python -m pytest -q
+```
+
+## Windows mounting
+
+Install WinFsp 2022 (1.10) or newer before mounting a vault. Native mounting is
+Windows-only; the Python tests use fakes where native libraries are unavailable.
+Stage 5 permits one writable mount per vault across processes. To confirm it
+with a disposable vault, leave `arx-cli mount ".\Vault" "V:"` running in one
+terminal, then run `arx-cli mount ".\Vault" "W:"` in another. The second command
+should report that the vault already has a writable mount. Stop the first mount
+with Ctrl+C and retry the second command to confirm that the lease is released.
+
+Run the automated Stage 5 checks with:
+
+```bash
+python -m pytest -q tests/test_writable_mount.py tests/test_filesystem_handles.py
+```
+
+For Stage 6 directory replacement, run the automated namespace/callback tests
+with:
+
+```bash
+python -m pytest -q tests/test_vault_namespace.py tests/test_filesystem_handles.py
+```
+
+On Windows, mount a disposable vault and run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\tests\manual_stage6.ps1 -Mount "V:"
+```
+
+This tests native non-empty replacement with closed destination children and
+file replacement with open destination handles. Use `-VaultObjects` when the
+vault is not `.\Vault`. WinFsp 1.10 rejects native directory replacement with
+open child handles before the ARX callback; displaced directory-subtree handles
+are covered by the automated callback tests.
+
+## Windows release candidate
+
+The 0.1.0 release is unsigned. On a 64-bit Windows machine with Python 3.11+,
+WinFsp, PyInstaller, and Inno Setup 7 (or 6), run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\packaging\build_windows.ps1
+```
+
+This builds a Python wheel, a portable ZIP, and an Inno Setup installer under
+`dist/`, plus SHA-256 checksums. The executable packages require WinFsp and do
+not install its driver. See `RELEASE_NOTES.md` for the validation status and
+known limitations. Generated ZIP files are ignored by Git.
+
+For native GUI/file lifecycle validation, run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\tests\manual_windows_release.ps1
+```
+
+The harness uses a disposable vault and must be run on Windows; it is not a
+substitute for the existing Stage 3C–3F native filesystem harnesses.

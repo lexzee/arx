@@ -73,6 +73,7 @@ from app.filesystem import (
     ARXOperations,
     NTStatusAccessDenied,
     NTStatusDirectoryNotEmpty,
+    NTStatusObjectNameCollision,
     NTStatusObjectNameNotFound,
 )
 from app.vault import Vault, vault_lock
@@ -198,6 +199,104 @@ def test_detached_directory_handle_does_not_list_replacement(tmp_path):
     }
     assert "new.txt" not in old_names
     assert "new.txt" in new_names
+
+
+def test_nonempty_directory_replacement_preserves_displaced_handles(tmp_path):
+    ops, vault, _key = make_operations(tmp_path)
+    source_dir = create_directory(ops, "source")
+    source_file = create_file(ops, "source/keep.txt", b"source")
+    create_directory(ops, "source/nested")
+    source_nested = create_file(ops, "source/nested/move.txt", b"nested")
+
+    old_target_dir = create_directory(ops, "target")
+    old_file = create_file(ops, "target/old.txt", b"old")
+    create_directory(ops, "target/nested")
+    old_nested_file = create_file(
+        ops, "target/nested/old.txt", b"old nested"
+    )
+    old_objects = {
+        old_file.node.object_id: vault.objects_path / old_file.node.object_id,
+        old_nested_file.node.object_id: (
+            vault.objects_path / old_nested_file.node.object_id
+        ),
+    }
+    old_file_peer = ops.open("\\target\\old.txt", 0, ACCESS)
+    old_nested_peer = ops.open("\\target\\nested\\old.txt", 0, ACCESS)
+
+    ops.rename(source_dir, "\\source", "\\target", True)
+
+    assert str(source_dir.node.path) == "\\target"
+    assert str(source_file.node.path) == "\\target\\keep.txt"
+    assert read_all(ops, source_file) == b"source"
+    assert read_all(ops, source_nested) == b"nested"
+    assert not old_target_dir.node.attached
+    assert not old_file.node.attached
+    assert not old_nested_file.node.attached
+    assert read_all(ops, old_file) == b"old"
+    assert read_all(ops, old_nested_file) == b"old nested"
+
+    # A stale handle may read its old generation, but cannot write through or
+    # issue a delete that affects the replacement now at the same pathname.
+    with pytest.raises(NTStatusAccessDenied):
+        ops.write(old_file, b"stale write", 0, False, False)
+    ops.cleanup(old_file, "\\target\\old.txt", 1)
+    assert read_all(ops, ops.open("\\target\\keep.txt", 0, ACCESS)) == b"source"
+
+    new_target = ops.open("\\target", 0, ACCESS)
+    new_names = {
+        entry["file_name"] for entry in ops.read_directory(new_target, None)
+    }
+    assert "keep.txt" in new_names
+    assert "nested" in new_names
+    assert "old.txt" not in new_names
+    old_names = {
+        entry["file_name"] for entry in ops.read_directory(old_target_dir, None)
+    }
+    assert "keep.txt" not in old_names
+    assert "nested" not in old_names
+
+    assert read_all(ops, old_file_peer) == b"old"
+    assert read_all(ops, old_nested_peer) == b"old nested"
+    assert all(path.exists() for path in old_objects.values())
+    ops.close(old_file)
+    assert old_objects[old_file.node.object_id].exists()
+    ops.close(old_file_peer)
+    assert not old_objects[old_file.node.object_id].exists()
+    ops.close(old_nested_file)
+    assert old_objects[old_nested_file.node.object_id].exists()
+    ops.close(old_nested_peer)
+    assert not old_objects[old_nested_file.node.object_id].exists()
+
+
+def test_nonempty_directory_replacement_requires_explicit_flag(tmp_path):
+    ops, _vault, _key = make_operations(tmp_path)
+    source_dir = create_directory(ops, "source")
+    source_file = create_file(ops, "source/child.txt", b"source")
+    create_directory(ops, "target")
+    old_file = create_file(ops, "target/old.txt", b"old")
+
+    with pytest.raises(NTStatusObjectNameCollision):
+        ops.rename(source_dir, "\\source", "\\target", False)
+
+    assert source_dir.node.attached
+    assert old_file.node.attached
+    assert read_all(ops, source_file) == b"source"
+    assert read_all(ops, old_file) == b"old"
+
+
+def test_directory_to_file_replacement_is_rejected_without_detaching(tmp_path):
+    ops, _vault, _key = make_operations(tmp_path)
+    source_dir = create_directory(ops, "source")
+    source_file = create_file(ops, "source/child.txt", b"source")
+    target_file = create_file(ops, "target.txt", b"target")
+
+    with pytest.raises(NTStatusAccessDenied):
+        ops.rename(source_dir, "\\source", "\\target.txt", True)
+
+    assert source_dir.node.attached
+    assert target_file.node.attached
+    assert read_all(ops, source_file) == b"source"
+    assert read_all(ops, target_file) == b"target"
 
 
 def test_replacement_preserves_old_handles_until_their_final_close(tmp_path):
@@ -494,6 +593,7 @@ def test_peer_close_retries_a_deferred_delete(tmp_path):
 
 def test_mount_enables_posix_before_creating_filesystem(tmp_path, monkeypatch):
     from app.filesystem import mount_vault
+    from app.mount_lock import WritableMountError
 
     _ops, vault, data_key = make_operations(tmp_path)
     events = []
@@ -513,6 +613,9 @@ def test_mount_enables_posix_before_creating_filesystem(tmp_path, monkeypatch):
         def start(self):
             events.append("start")
 
+        def stop(self):
+            events.append("stop")
+
     monkeypatch.setattr(
         sys.modules["winfspy"], "FileSystem", FakeFileSystem, raising=False
     )
@@ -525,9 +628,99 @@ def test_mount_enables_posix_before_creating_filesystem(tmp_path, monkeypatch):
         lambda _params: events.append("posix"),
     )
 
-    mount_vault(vault, data_key, "V:")
+    filesystem = mount_vault(vault, data_key, "V:")
 
     assert events == ["volume-params", "version", "posix", "create", "start"]
+    with pytest.raises(WritableMountError, match="already has a writable mount"):
+        mount_vault(vault, data_key, "W:")
+    filesystem.stop()
+    assert events[-1] == "stop"
+
+
+def test_mount_start_failure_stops_native_filesystem(tmp_path, monkeypatch):
+    from app.filesystem import mount_vault
+
+    _ops, vault, data_key = make_operations(tmp_path)
+    events = []
+
+    class FakeFileSystem:
+        def __init__(self, _mountpoint, _operations, **_volume_params):
+            self._volume_params = object()
+            self._apply_volume_params()
+            self._create_file_system()
+
+        def _apply_volume_params(self):
+            pass
+
+        def _create_file_system(self):
+            pass
+
+        def start(self):
+            events.append("start")
+            raise RuntimeError("start failed")
+
+        def stop(self):
+            events.append("stop")
+
+    monkeypatch.setattr(
+        sys.modules["winfspy"], "FileSystem", FakeFileSystem, raising=False
+    )
+    monkeypatch.setattr(
+        "app.filesystem._check_posix_winfsp_support", lambda: None
+    )
+    monkeypatch.setattr(
+        "app.filesystem._enable_posix_unlink_rename", lambda _params: None
+    )
+
+    with pytest.raises(RuntimeError, match="start failed"):
+        mount_vault(vault, data_key, "V:")
+    assert events == ["start", "stop"]
+
+    # A successful cleanup stop releases the Stage 5 writable-mount lease.
+    from app.mount_lock import acquire_writable_mount
+
+    lease = acquire_writable_mount(vault)
+    lease.release()
+
+
+def test_mount_stop_failure_keeps_writable_lease(tmp_path, monkeypatch):
+    from app.filesystem import mount_vault
+    from app.mount_lock import WritableMountError, acquire_writable_mount
+
+    _ops, vault, data_key = make_operations(tmp_path)
+
+    class FakeFileSystem:
+        def __init__(self, _mountpoint, _operations, **_volume_params):
+            self.fail_stop = True
+
+        def start(self):
+            pass
+
+        def stop(self):
+            if self.fail_stop:
+                raise RuntimeError("stop failed")
+
+    monkeypatch.setattr(
+        sys.modules["winfspy"], "FileSystem", FakeFileSystem, raising=False
+    )
+    monkeypatch.setattr(
+        "app.filesystem._check_posix_winfsp_support", lambda: None
+    )
+    monkeypatch.setattr(
+        "app.filesystem._enable_posix_unlink_rename", lambda _params: None
+    )
+
+    filesystem = mount_vault(vault, data_key, "V:")
+    with pytest.raises(RuntimeError, match="stop failed"):
+        filesystem.stop()
+    with pytest.raises(WritableMountError, match="already has a writable mount"):
+        acquire_writable_mount(vault)
+
+    # A later successful stop releases the lease and permits a new mount.
+    filesystem.fail_stop = False
+    filesystem.stop()
+    lease = acquire_writable_mount(vault)
+    lease.release()
 
 
 def test_posix_winfsp_version_check_rejects_old_driver(monkeypatch):
