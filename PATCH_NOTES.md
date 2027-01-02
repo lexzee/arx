@@ -309,11 +309,56 @@ transaction locking while keeping mount-only state explicitly process-local.
   and produce a warning because Stage 4 always uses its disposable vault.
 - This stage serializes metadata transactions on local vault storage. It does
   not provide a distributed lock, a shared cross-process namespace, a shared
-  open-handle registry, or coordinated write buffers. Independent writable
-  mount processes are not supported concurrently: use one writable mount
-  process at a time (or direct `Vault` callers without mounted handles), and
-  remount after another process changes metadata. Mount-time orphan collection
-  and final-close unlinking remain process-local.
+  open-handle registry, or coordinated write buffers. Stage 5 enforces the
+  single-writable-mount policy described below; full shared writable namespaces
+  remain unsupported. Mount-time orphan collection and final-close unlinking
+  remain process-local.
+
+## Filesystem Stage 5 — Writable-mount exclusion
+
+- `app/mount_lock.py` adds a persistent sibling lock file named
+  `.<vault-name>.writable.arx.lock`. `mount_vault()` acquires a non-blocking
+  exclusive lease before constructing the WinFsp adapter. A second writable
+  mount of the same vault is rejected with a clear error instead of allowing
+  independent namespaces and write buffers to diverge.
+- The lease is released only after `FileSystem.stop()` succeeds. A failed native
+  stop retains it, preserving the existing failed-unmount safety rule. Mount
+  startup cleanup releases the lease after a successful cleanup stop; a failed
+  cleanup stop remains conservative and requires explicit recovery.
+- The lock uses `msvcrt.locking` on Windows and `fcntl.flock` on POSIX. The
+  process-local registry also rejects duplicate mounts in one Python process,
+  and the at-fork hook prevents children from inheriting the parent's lease.
+  The lock file is intentionally not removed on release, avoiding inode races
+  with waiters.
+- `tests/test_writable_mount.py` covers same-process exclusion, spawned-process
+  exclusion, persistent lock-file reuse, and reacquisition after release.
+  `tests/test_filesystem_handles.py` covers the `mount_vault()` boundary,
+  startup-failure cleanup, successful stop, and failed-stop lease retention.
+- Full coherent concurrent writable mounts, shared open-handle registries,
+  coordinated write buffers, and cross-process orphan/final-close coordination
+  remain later-stage work. Direct `ARXOperations` callback tests are not native
+  mounts and do not replace Windows integration validation.
+
+### Manual Stage 5 confirmation on Windows
+
+Use a disposable vault, not an existing vault. In one terminal, start a writable
+mount and leave it running:
+
+```powershell
+arx-cli mount ".\Vault" "V:"
+```
+
+In a second terminal, attempt to mount the same vault at another drive letter:
+
+```powershell
+arx-cli mount ".\Vault" "W:"
+```
+
+The second command should fail with `This vault already has a writable mount`.
+Press Ctrl+C in the first terminal to unmount it, then rerun the second command;
+it should now mount successfully. Stop that mount with Ctrl+C as well. The
+persistent lock file may remain beside the vault, but it must not block the next
+mount after a successful unmount.
 
 ## Supported operations
 
@@ -366,9 +411,9 @@ transaction locking while keeping mount-only state explicitly process-local.
 - Replacing a non-empty directory.
 - Rename/delete of the vault root.
 - Full Windows timestamp and attribute semantics.
-- Fully coherent concurrent writable mounts in separate processes. Stage 4
-  locks metadata transactions, but independent writable mount processes still
-  require a single-writer policy and remounting between processes.
+- Fully coherent concurrent writable mounts in separate processes. Stage 5
+  rejects a second writable mount of the same vault; shared namespaces, open
+  handles, write buffers, and final-close coordination remain process-local.
 - Files larger than 64 MiB when opened for modification (existing RAM-buffer
   limit).
 
@@ -381,10 +426,10 @@ transaction locking while keeping mount-only state explicitly process-local.
    files) before running `pip install -e .` if needed. The `winfspy` and
    `pywin32` dependencies are Windows-only.
 4. Run `python -m pytest -q` for the metadata, crypto/path, handle-lifetime,
-   delete-on-close, Stage 3E concurrency, Stage 4 cross-process locking, and
-   manual-harness regression tests. On Windows, also run
-   `python -m pytest -q tests/test_vault_locking.py` to exercise the Windows
-   file-lock backend.
+   delete-on-close, Stage 3E concurrency, Stage 4 cross-process locking,
+   Stage 5 writable-mount exclusion, and manual-harness regression tests. On
+   Windows, also run `python -m pytest -q tests/test_vault_locking.py
+   tests/test_writable_mount.py` to exercise the Windows file-lock backends.
 5. On Windows, run the extended-API Stage 3C, Stage 3D, Stage 3E, and Stage 3F
    manual harnesses against a disposable vault, one harness at a time:
    ```powershell

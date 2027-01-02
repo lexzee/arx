@@ -61,6 +61,6 @@ key is included in the repository. Generated ZIP files are ignored by Git.
 - Files larger than 64 MiB cannot be opened for modification in the browser.
 - External applications can retain WinFsp handles; close them before unmounting
   and use Refresh after external edits.
-- Independent writable mount processes are not a coherent shared namespace;
-  use one writable mount process at a time.
+- Stage 5 rejects a second writable mount of the same vault. Independent
+  writable mounts are not a coherent shared namespace and remain unsupported.
 - Full Windows timestamp and attribute semantics remain unsupported.

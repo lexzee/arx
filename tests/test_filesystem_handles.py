@@ -494,6 +494,7 @@ def test_peer_close_retries_a_deferred_delete(tmp_path):
 
 def test_mount_enables_posix_before_creating_filesystem(tmp_path, monkeypatch):
     from app.filesystem import mount_vault
+    from app.mount_lock import WritableMountError
 
     _ops, vault, data_key = make_operations(tmp_path)
     events = []
@@ -513,6 +514,9 @@ def test_mount_enables_posix_before_creating_filesystem(tmp_path, monkeypatch):
         def start(self):
             events.append("start")
 
+        def stop(self):
+            events.append("stop")
+
     monkeypatch.setattr(
         sys.modules["winfspy"], "FileSystem", FakeFileSystem, raising=False
     )
@@ -525,9 +529,13 @@ def test_mount_enables_posix_before_creating_filesystem(tmp_path, monkeypatch):
         lambda _params: events.append("posix"),
     )
 
-    mount_vault(vault, data_key, "V:")
+    filesystem = mount_vault(vault, data_key, "V:")
 
     assert events == ["volume-params", "version", "posix", "create", "start"]
+    with pytest.raises(WritableMountError, match="already has a writable mount"):
+        mount_vault(vault, data_key, "W:")
+    filesystem.stop()
+    assert events[-1] == "stop"
 
 
 def test_mount_start_failure_stops_native_filesystem(tmp_path, monkeypatch):
@@ -568,6 +576,52 @@ def test_mount_start_failure_stops_native_filesystem(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="start failed"):
         mount_vault(vault, data_key, "V:")
     assert events == ["start", "stop"]
+
+    # A successful cleanup stop releases the Stage 5 writable-mount lease.
+    from app.mount_lock import acquire_writable_mount
+
+    lease = acquire_writable_mount(vault)
+    lease.release()
+
+
+def test_mount_stop_failure_keeps_writable_lease(tmp_path, monkeypatch):
+    from app.filesystem import mount_vault
+    from app.mount_lock import WritableMountError, acquire_writable_mount
+
+    _ops, vault, data_key = make_operations(tmp_path)
+
+    class FakeFileSystem:
+        def __init__(self, _mountpoint, _operations, **_volume_params):
+            self.fail_stop = True
+
+        def start(self):
+            pass
+
+        def stop(self):
+            if self.fail_stop:
+                raise RuntimeError("stop failed")
+
+    monkeypatch.setattr(
+        sys.modules["winfspy"], "FileSystem", FakeFileSystem, raising=False
+    )
+    monkeypatch.setattr(
+        "app.filesystem._check_posix_winfsp_support", lambda: None
+    )
+    monkeypatch.setattr(
+        "app.filesystem._enable_posix_unlink_rename", lambda _params: None
+    )
+
+    filesystem = mount_vault(vault, data_key, "V:")
+    with pytest.raises(RuntimeError, match="stop failed"):
+        filesystem.stop()
+    with pytest.raises(WritableMountError, match="already has a writable mount"):
+        acquire_writable_mount(vault)
+
+    # A later successful stop releases the lease and permits a new mount.
+    filesystem.fail_stop = False
+    filesystem.stop()
+    lease = acquire_writable_mount(vault)
+    lease.release()
 
 
 def test_posix_winfsp_version_check_rejects_old_driver(monkeypatch):

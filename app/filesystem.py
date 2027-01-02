@@ -1,7 +1,9 @@
 """Writable WinFsp adapter for ARX.
 
 The adapter decrypts metadata once at mount, maintains an in-memory namespace,
-and decrypts only the AES-GCM chunks requested by Windows.
+and decrypts only the AES-GCM chunks requested by Windows. Stage 5 permits one
+writable mount of a vault across processes; full shared writable namespaces
+remain a later-stage limitation.
 """
 from __future__ import annotations
 
@@ -24,6 +26,7 @@ from .paths import (
     validate_vault_name,
     vault_name_collision_key,
 )
+from .mount_lock import acquire_writable_mount
 from .vault import (
     VaultError,
     process_vault_lock,
@@ -2258,46 +2261,65 @@ def mount_vault(vault, data_key: bytes, mountpoint: str, debug: bool = False):
             flush=True,
         )
 
-    operations = ARXOperations(vault, data_key)
-    if debug:
-        _trace_winfsp_callbacks(operations)
-
-    class PosixFileSystem(FileSystem):
-        def _apply_volume_params(self):
-            super()._apply_volume_params()
-            # This must happen before FileSystem._create_file_system calls
-            # FspFileSystemCreate.  Otherwise the kernel rejects renames with
-            # open descendants before our rename callback is invoked.
-            _check_posix_winfsp_support()
-            _enable_posix_unlink_rename(self._volume_params)
-
-    fs = PosixFileSystem(
-        str(mountpoint),
-        operations,
-        sector_size=512,
-        sectors_per_allocation_unit=1,
-        volume_creation_time=filetime_now(),
-        volume_serial_number=0,
-        file_info_timeout=1000,
-        case_sensitive_search=0,
-        case_preserved_names=1,
-        unicode_on_disk=1,
-        persistent_acls=1,
-        read_only_volume=False,
-        post_cleanup_when_modified_only=1,
-        um_file_context_is_user_context2=1,
-        file_system_name="ARX",
-        debug=debug,
-    )
+    # Stage 5 prevents independent writable mount processes from using
+    # separate in-memory namespaces and write buffers for the same vault.
+    lease = acquire_writable_mount(vault)
+    fs = None
     try:
+        operations = ARXOperations(vault, data_key)
+        if debug:
+            _trace_winfsp_callbacks(operations)
+
+        class PosixFileSystem(FileSystem):
+            def _apply_volume_params(self):
+                super()._apply_volume_params()
+                # This must happen before FileSystem._create_file_system calls
+                # FspFileSystemCreate.  Otherwise the kernel rejects renames
+                # with open descendants before our rename callback is invoked.
+                _check_posix_winfsp_support()
+                _enable_posix_unlink_rename(self._volume_params)
+
+            def stop(self):
+                # Keep the lease after a failed native stop.  The old mount
+                # may still be active, and another writer must not start until
+                # a successful stop has completed.
+                result = super().stop()
+                lease.release()
+                return result
+
+        fs = PosixFileSystem(
+            str(mountpoint),
+            operations,
+            sector_size=512,
+            sectors_per_allocation_unit=1,
+            volume_creation_time=filetime_now(),
+            volume_serial_number=0,
+            file_info_timeout=1000,
+            case_sensitive_search=0,
+            case_preserved_names=1,
+            unicode_on_disk=1,
+            persistent_acls=1,
+            read_only_volume=False,
+            post_cleanup_when_modified_only=1,
+            um_file_context_is_user_context2=1,
+            file_system_name="ARX",
+            debug=debug,
+        )
         fs.start()
     except Exception:
         # FileSystem.start() marks the filesystem as started before asking
         # WinFsp to mount it.  If mounting or dispatcher startup fails, stop()
         # releases the native handle instead of leaking it in the GUI worker.
-        try:
-            fs.stop()
-        except Exception:
-            pass
+        if fs is not None:
+            try:
+                fs.stop()
+            except Exception:
+                # A failed native stop deliberately retains the lease.
+                pass
+        else:
+            try:
+                lease.release()
+            except Exception:
+                pass
         raise
     return fs

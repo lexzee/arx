@@ -25,6 +25,17 @@ python -m pytest -q
 
 Install WinFsp 2022 (1.10) or newer before mounting a vault. Native mounting is
 Windows-only; the Python tests use fakes where native libraries are unavailable.
+Stage 5 permits one writable mount per vault across processes. To confirm it
+with a disposable vault, leave `arx-cli mount ".\Vault" "V:"` running in one
+terminal, then run `arx-cli mount ".\Vault" "W:"` in another. The second command
+should report that the vault already has a writable mount. Stop the first mount
+with Ctrl+C and retry the second command to confirm that the lease is released.
+
+Run the automated Stage 5 checks with:
+
+```bash
+python -m pytest -q tests/test_writable_mount.py tests/test_filesystem_handles.py
+```
 
 ## Windows release candidate
 
