@@ -55,14 +55,28 @@ function Wait-ForWrittenObject {
             $stableSnapshots = 0
             $previous = $snapshot
         }
-        if ($newNames.Count -eq 1 -and
-            $after[$newNames[0]] -eq $expectedSize -and
-            $stableSnapshots -ge 2) {
+        $matchingNames = @(
+            $newNames | Where-Object { $after[$_] -eq $expectedSize }
+        )
+        $emptyGenerations = @(
+            $newNames | Where-Object { $after[$_] -eq 20 }
+        )
+        # The creation handle can retain both the initial empty object and the
+        # written object until its final Close.  These fixtures use non-empty
+        # text, so wait for the written generation and for the empty generation
+        # to be reclaimed rather than requiring exactly one new object name.
+        if ($matchingNames.Count -eq 1 -and
+            $emptyGenerations.Count -eq 0 -and $stableSnapshots -ge 2) {
             return
         }
         Start-Sleep -Milliseconds 50
     }
-    throw "Timed out waiting for the written object for '$Text'."
+    $after = Get-ObjectSet
+    $newNames = @(
+        $after.Keys | Where-Object { -not $Before.ContainsKey($_) }
+    )
+    $details = @($newNames | ForEach-Object { "$_=$($after[$_])" }) -join ', '
+    throw "Timed out waiting for the written object for '$Text'. Found: $details"
 }
 
 function Write-TestFile {
