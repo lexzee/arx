@@ -123,7 +123,13 @@ transaction locking while keeping mount-only state explicitly process-local.
 
 - Add a File Browser destination and a Vault Manager **Browse files** action for
   mounted vaults. The browser lists immediate files and folders, supports Up and
-  double-click navigation, and previews UTF-8 text or binary data in a hex editor.
+  double-click navigation, and provides Plain text and Hex editor modes. UTF-8,
+  BOM-marked Unicode, and common Windows text encodings are preserved on save;
+  binary data remains hex by default.
+- Add **Open externally** for the OS default application and **Open with…** for
+  a user-selected executable. Both use validated mounted paths and pass arguments
+  without a shell. External applications may keep WinFsp handles open, so the
+  browser tells the user to refresh after changes and close them before unmounting.
 - File operations run in a `QThread` through the active mounted drive, rather
   than bypassing the ARX namespace through direct metadata calls. Create file,
   create folder, edit/save, rename, and delete are supported. Edits use a
@@ -135,9 +141,11 @@ transaction locking while keeping mount-only state explicitly process-local.
   close wait for or reject work while a file operation is active, preserving the
   Stage 5 unmount-before-key-clearing lifecycle.
 - Tests cover mounted-root CRUD and navigation, unsafe paths, size limits,
-  symlink rejection, background execution, browser editing/rename/delete flows,
-  and lock/unmount/close blocking. Real Windows WinFsp file operations still
-  require integration validation on the Windows target.
+  symlink rejection, background execution, text/hex mode conversion and encoding
+  round-trips, external application requests, browser editing/rename/delete
+  flows, and lock/unmount/close blocking. Real Windows WinFsp file operations
+  and external-application handle behavior still require integration validation
+  on the Windows target.
 
 ## Rename, replacement, and handle identity
 

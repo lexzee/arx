@@ -96,6 +96,16 @@ class MountedFileStore:
         self._check_reparse(path)
         return path, canonical
 
+    def native_path(self, relative: str, allow_root: bool = False) -> Path:
+        """Resolve a validated path for an OS-level external application.
+
+        This does not bypass the mounted-file validation used by reads and
+        writes.  Callers must still check that the result is the intended file
+        before launching an application.
+        """
+        path, _canonical = self._path(relative, allow_root=allow_root)
+        return path
+
     @staticmethod
     def _require_directory(path: Path) -> None:
         if not path.is_dir():

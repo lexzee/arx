@@ -113,6 +113,11 @@ def test_dashboard_starts_with_empty_state_and_sidebar(application, tmp_path):
         assert "No vaults registered yet" in labels
         assert "0" in labels
         assert "WinFsp" in labels
+        window_labels = [
+            label.text() for label in window.findChildren(QLabel)
+        ]
+        assert "GUI FOUNDATION" not in window_labels
+        assert "Core engine unchanged" not in window_labels
     finally:
         close_window(window)
 
@@ -1105,6 +1110,10 @@ def test_file_browser_supports_browse_edit_rename_and_delete(
         page.save_button.click()
         wait_for_file_idle(application, window)
         assert (mounted_root / "root.bin").read_bytes() == b"\x01\x02"
+        page.editor_format.setCurrentText("Plain text")
+        assert page._editor_mode == "hex"
+        assert "not valid plain text" in page.error_label.text()
+        page.clear_error()
 
         docs_item = next(
             page.file_list.item(index)
@@ -1124,8 +1133,43 @@ def test_file_browser_supports_browse_edit_rename_and_delete(
         page.file_list.setCurrentItem(note_item)
         wait_for_file_idle(application, window)
         assert page.editor.toPlainText() == "before"
+        assert page._editor_mode == "text"
+        assert page.editor_format.currentText() == "Plain text"
+        page.editor_format.setCurrentText("Hex")
+        assert page._editor_mode == "hex"
+        page.editor_format.setCurrentText("Plain text")
+        assert page.editor.toPlainText() == "before"
+
+        opened_urls = []
+        monkeypatch.setattr(
+            "gui.windows.main_window.QDesktopServices.openUrl",
+            lambda url: opened_urls.append(url) or True,
+        )
+        page.open_external_button.click()
+        assert len(opened_urls) == 1
+        assert opened_urls[0].isLocalFile()
+        assert opened_urls[0].toLocalFile().endswith("note.txt")
+
+        launches = []
+        monkeypatch.setattr(
+            "gui.windows.file_browser.QFileDialog.getOpenFileName",
+            lambda *args, **kwargs: ("notepad.exe", ""),
+        )
+        monkeypatch.setattr(
+            "gui.windows.main_window.QProcess.startDetached",
+            lambda program, args: launches.append((program, args))
+            or (True, 123),
+        )
+        page.open_with_button.click()
+        assert len(launches) == 1
+        assert launches[0][0] == "notepad.exe"
+        assert launches[0][1][0].endswith("note.txt")
 
         page.editor.setPlainText("after")
+        page.open_external_button.click()
+        assert "Save your changes" in page.error_label.text()
+        assert len(opened_urls) == 1
+        page.clear_error()
         page.save_button.click()
         wait_for_file_idle(application, window)
         assert (mounted_root / "docs" / "note.txt").read_text(
@@ -1201,6 +1245,7 @@ def test_file_operation_blocks_lock_unmount_and_close(
             time.sleep(0.01)
         assert started.is_set()
         assert window._file_workers
+        assert not window._open_file_externally(str(vault), "blocked.txt")
 
         assert not window._unmount_vault(str(vault))
         assert not window._lock_vault(str(vault))

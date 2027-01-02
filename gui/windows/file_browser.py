@@ -10,11 +10,13 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QComboBox,
+    QFileDialog,
     QVBoxLayout,
     QWidget,
 )
 
 from app.paths import UnsafePathError, validate_vault_name
+from gui.services.file_preview import TextDocument, decode_text, encode_text
 from gui.services.file_service import (
     MAX_FILE_OPERATION_BYTES,
     FileOperationRequest,
@@ -28,6 +30,7 @@ class FileBrowserPage(QWidget):
     """Browse and manage files only while their vault is mounted and unlocked."""
 
     operation_requested = Signal(object)
+    external_open_requested = Signal(str, str, str)
 
     def __init__(self, sessions=None, mounts=None, on_back=None, parent=None):
         super().__init__(parent)
@@ -45,6 +48,9 @@ class FileBrowserPage(QWidget):
         self._selected_relative_path = ""
         self._loaded_file_path = ""
         self._editor_mode = "text"
+        self._file_encoding = "utf-8"
+        self._file_bom = b""
+        self._editor_dirty = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(34, 30, 34, 30)
@@ -130,19 +136,55 @@ class FileBrowserPage(QWidget):
         toolbar.addStretch()
         layout.addLayout(toolbar)
 
+        editor_options = QHBoxLayout()
+        editor_options.setSpacing(8)
         self.editor_mode_label = QLabel("Select a file to preview or edit")
         self.editor_mode_label.setObjectName("formHint")
         self.editor_mode_label.setWordWrap(True)
-        layout.addWidget(self.editor_mode_label)
+        editor_options.addWidget(self.editor_mode_label, 1)
+        self.editor_format = QComboBox()
+        self.editor_format.setObjectName("editorFormat")
+        self.editor_format.addItems(["Plain text", "Hex"])
+        self.editor_format.setToolTip("Choose how the loaded file is displayed")
+        self.editor_format.currentTextChanged.connect(
+            self._editor_format_changed
+        )
+        editor_options.addWidget(self.editor_format)
+        layout.addLayout(editor_options)
+
         self.editor = QPlainTextEdit()
         self.editor.setObjectName("fileEditor")
         self.editor.setPlaceholderText("File contents appear here")
         self.editor.textChanged.connect(self._editor_changed)
         layout.addWidget(self.editor, 1)
+
+        file_actions = QHBoxLayout()
+        file_actions.setSpacing(8)
+        self.open_external_button = QPushButton("Open externally")
+        self.open_external_button.setObjectName("secondaryButton")
+        self.open_external_button.setToolTip(
+            "Open with the default application. Close external applications "
+            "before unmounting the vault."
+        )
+        self.open_external_button.clicked.connect(
+            lambda _checked=False: self._request_external_open()
+        )
+        file_actions.addWidget(self.open_external_button)
+        self.open_with_button = QPushButton("Open with…")
+        self.open_with_button.setObjectName("secondaryButton")
+        self.open_with_button.setToolTip(
+            "Choose an installed executable to open this mounted file."
+        )
+        self.open_with_button.clicked.connect(
+            lambda _checked=False: self._choose_external_application()
+        )
+        file_actions.addWidget(self.open_with_button)
+        file_actions.addStretch()
         self.save_button = QPushButton("Save file")
         self.save_button.setObjectName("primaryButton")
         self.save_button.clicked.connect(lambda _checked=False: self._save_file())
-        layout.addWidget(self.save_button, 0, Qt.AlignmentFlag.AlignRight)
+        file_actions.addWidget(self.save_button)
+        layout.addLayout(file_actions)
 
         self.status_label = QLabel()
         self.status_label.setObjectName("formHint")
@@ -159,6 +201,32 @@ class FileBrowserPage(QWidget):
     def _go_back(self) -> None:
         if callable(self.on_back):
             self.on_back()
+
+    def _request_external_open(self, program: str = "") -> None:
+        """Ask MainWindow to open a validated path in an OS application."""
+        if self._operation_busy:
+            return
+        if self._editor_dirty:
+            self.show_error(
+                "Save your changes before opening the file externally."
+            )
+            return
+        entry = self._selected_entry()
+        vault_path = self.selected_path()
+        if entry is None or entry.is_directory or not vault_path:
+            self.show_error("Select a file to open externally.")
+            return
+        self.external_open_requested.emit(str(vault_path), entry.path, program)
+
+    def _choose_external_application(self) -> None:
+        program, _selected_filter = QFileDialog.getOpenFileName(
+            self,
+            "Choose an application",
+            "",
+            "Executable files (*.exe *.app *.bin);;All files (*)",
+        )
+        if program:
+            self._request_external_open(program)
 
     def selected_path(self):
         return self.vault_combo.currentData()
@@ -327,6 +395,8 @@ class FileBrowserPage(QWidget):
             if self._matches_vault_request(request):
                 self._request_operation("list", path=self.current_path)
         elif request.operation == "write_file":
+            if self._matches_file_request(request):
+                self._editor_dirty = False
             self.status_label.setText("File saved.")
         self._update_controls()
 
@@ -479,6 +549,90 @@ class FileBrowserPage(QWidget):
                 "delete", path=entry.path, recursive=entry.is_directory
             )
 
+    def _display_editor(
+        self, mode: str, content: str, label: str, dirty: bool = False
+    ) -> None:
+        previous = self._refreshing
+        self._refreshing = True
+        try:
+            self._editor_mode = mode
+            self.editor_format.setCurrentText(
+                "Plain text" if mode == "text" else "Hex"
+            )
+            self.editor.setPlainText(content)
+            self.editor_mode_label.setText(label)
+            self._editor_dirty = dirty
+        finally:
+            self._refreshing = previous
+
+    def _reset_editor_format(self) -> None:
+        previous = self._refreshing
+        self._refreshing = True
+        try:
+            self.editor_format.setCurrentText(
+                "Plain text" if self._editor_mode == "text" else "Hex"
+            )
+        finally:
+            self._refreshing = previous
+
+    def _editor_format_changed(self, text: str) -> None:
+        if self._refreshing:
+            return
+        self._change_editor_mode("text" if text == "Plain text" else "hex")
+
+    def _change_editor_mode(self, mode: str) -> None:
+        if mode == self._editor_mode:
+            return
+        if not self._loaded_file_path or self._operation_busy:
+            self._reset_editor_format()
+            return
+
+        current = self.editor.toPlainText()
+        try:
+            if mode == "hex":
+                if self._editor_mode == "text":
+                    raw = encode_text(
+                        TextDocument(
+                            current, self._file_encoding, self._file_bom
+                        )
+                    )
+                else:
+                    raw = bytes.fromhex("".join(current.split()))
+                content = raw.hex(" ")
+                label = (
+                    "Hex editor. Edit hex and save to replace the file."
+                )
+            else:
+                if self._editor_mode != "hex":
+                    return
+                raw = bytes.fromhex("".join(current.split()))
+                document = decode_text(
+                    raw,
+                    self._selected_entry().name
+                    if self._selected_entry() is not None
+                    else "",
+                    self._file_encoding,
+                )
+                if document is None:
+                    raise ValueError(
+                        "This file is not valid plain text in its current encoding. "
+                        "Use Hex or open it externally."
+                    )
+                self._file_encoding = document.encoding
+                self._file_bom = document.bom
+                content = document.text
+                label = f"Plain text ({document.encoding}). Edit and save as text."
+        except (ValueError, UnicodeError, LookupError) as exc:
+            self.show_error(
+                str(exc)
+                or "The file cannot be displayed in the requested format."
+            )
+            self._reset_editor_format()
+            return
+
+        self._display_editor(mode, content, label, self._editor_dirty)
+        self._update_controls()
+
     def _save_file(self) -> None:
         if (
             not self._selected_relative_path
@@ -491,9 +645,18 @@ class FileBrowserPage(QWidget):
             if self._editor_mode == "hex":
                 raw = bytes.fromhex("".join(text.split()))
             else:
-                raw = text.encode("utf-8")
-        except (ValueError, UnicodeError):
-            self.show_error("Enter valid hexadecimal data for this binary file.")
+                raw = encode_text(
+                    TextDocument(text, self._file_encoding, self._file_bom)
+                )
+        except (ValueError, UnicodeError, LookupError):
+            if self._editor_mode == "hex":
+                message = "Enter valid hexadecimal data for this binary file."
+            else:
+                message = (
+                    "This text cannot be represented in the file's current "
+                    "encoding. Reopen the file or choose Hex before saving."
+                )
+            self.show_error(message)
             return
         if len(raw) > MAX_FILE_OPERATION_BYTES:
             self.show_error("Files larger than 64 MiB cannot be saved.")
@@ -506,41 +669,34 @@ class FileBrowserPage(QWidget):
 
     def _show_file_data(self, data) -> None:
         raw = bytes(data)
-        text = None
-        if b"\x00" not in raw:
-            try:
-                text = raw.decode("utf-8")
-            except UnicodeDecodeError:
-                pass
-        previous = self._refreshing
-        self._refreshing = True
-        try:
-            if text is None:
-                self._editor_mode = "hex"
-                self.editor.setPlainText(raw.hex(" "))
-                self.editor_mode_label.setText(
-                    "Hex editor (binary file). Edit hex and save to replace it."
-                )
-            else:
-                self._editor_mode = "text"
-                self.editor.setPlainText(text)
-                self.editor_mode_label.setText("Text editor (UTF-8).")
-        finally:
-            self._refreshing = previous
+        entry = self._selected_entry()
+        document = decode_text(raw, entry.name if entry is not None else "")
+        self._file_encoding = document.encoding if document else "utf-8"
+        self._file_bom = document.bom if document else b""
+        if document is not None:
+            self._display_editor(
+                "text",
+                document.text,
+                f"Plain text ({document.encoding}). Edit and save as text.",
+            )
+        else:
+            self._display_editor(
+                "hex",
+                raw.hex(" "),
+                "Hex editor (binary file). Edit hex and save to replace it.",
+            )
 
     def _clear_editor(self) -> None:
-        previous = self._refreshing
-        self._refreshing = True
-        try:
-            self.editor.clear()
-            self._loaded_file_path = ""
-            self._editor_mode = "text"
-            self.editor_mode_label.setText("Select a file to preview or edit")
-        finally:
-            self._refreshing = previous
+        self._loaded_file_path = ""
+        self._file_encoding = "utf-8"
+        self._file_bom = b""
+        self._display_editor(
+            "text", "", "Select a file to preview or edit"
+        )
 
     def _editor_changed(self) -> None:
         if not self._refreshing:
+            self._editor_dirty = True
             self._update_controls()
 
     def _clear_file_view(self) -> None:
@@ -574,9 +730,9 @@ class FileBrowserPage(QWidget):
         available = mount is not None and unlocked
         busy = self._operation_busy or (key in self._busy_paths if key else False)
         entry = self._selected_entry()
+        has_entry_file = entry is not None and not entry.is_directory
         has_file = (
-            entry is not None
-            and not entry.is_directory
+            has_entry_file
             and self._loaded_file_path == self._selected_relative_path
             and bool(self._selected_relative_path)
         )
@@ -593,7 +749,14 @@ class FileBrowserPage(QWidget):
         self.rename_button.setEnabled(available and entry is not None and not busy)
         self.delete_button.setEnabled(available and entry is not None and not busy)
         self.editor.setEnabled(has_file and available and not busy)
+        self.editor_format.setEnabled(has_file and available and not busy)
         self.save_button.setEnabled(has_file and available and not busy)
+        self.open_external_button.setEnabled(
+            has_entry_file and available and not busy
+        )
+        self.open_with_button.setEnabled(
+            has_entry_file and available and not busy
+        )
 
         if mount is None:
             self.mount_hint.setText(

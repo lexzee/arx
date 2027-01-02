@@ -1,8 +1,8 @@
 """Main desktop window, sidebar navigation, and vault registry dashboard."""
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, Qt, QTimer
-from PySide6.QtGui import QIcon
+from PySide6.QtCore import QEvent, QProcess, QTimer, QUrl, Qt
+from PySide6.QtGui import QDesktopServices, QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from gui.resources import resource_path
-from gui.services.file_service import MountedFileStore
+from gui.services.file_service import FileServiceError, MountedFileStore
 from gui.services.mount_service import (
     VaultMount,
     mount_supported,
@@ -168,7 +168,6 @@ class MainWindow(QMainWindow):
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         )
         self.sidebar_layout.addWidget(self.sidebar, 1)
-        self._build_sidebar_engine_card()
         root.addWidget(self.sidebar_container)
 
         self.content = QWidget()
@@ -218,22 +217,6 @@ class MainWindow(QMainWindow):
         names.addWidget(subtitle)
         brand.addLayout(names, 1)
         self.sidebar_layout.addLayout(brand)
-
-    def _build_sidebar_engine_card(self) -> None:
-        self.sidebar_layout.addStretch()
-        card = QFrame()
-        card.setObjectName("engineCard")
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(4)
-        eyebrow = QLabel("GUI FOUNDATION")
-        eyebrow.setObjectName("sidebarEyebrow")
-        note = QLabel("Core engine unchanged")
-        note.setObjectName("sidebarNote")
-        note.setWordWrap(True)
-        layout.addWidget(eyebrow)
-        layout.addWidget(note)
-        self.sidebar_layout.addWidget(card)
 
     def _build_sidebar(self) -> None:
         for row, (key, title) in enumerate(self._NAVIGATION):
@@ -298,6 +281,9 @@ class MainWindow(QMainWindow):
         )
         self.file_browser_page.operation_requested.connect(
             self._request_file_operation
+        )
+        self.file_browser_page.external_open_requested.connect(
+            self._open_file_externally
         )
         self._add_page("browser", self.file_browser_page)
 
@@ -482,6 +468,76 @@ class MainWindow(QMainWindow):
                 request, f"Unable to start the file operation: {exc}"
             )
             self._refresh_file_browser()
+
+    def _open_file_externally(
+        self, vault_path: str, relative_path: str, program: str = ""
+    ) -> bool:
+        """Open a validated mounted file with an OS application.
+
+        External applications can keep WinFsp handles open.  The status message
+        tells the user to close them before unmounting; the existing unmount
+        safeguards still preserve the session if the native unmount fails.
+        """
+        key = vault_path_key(vault_path)
+        if (
+            self._file_workers
+            or self._mount_workers
+            or self._unmount_workers
+            or self._lock_all_when_ready
+            or self._close_when_ready
+            or self._auto_lock_pending
+        ):
+            self.file_browser_page.show_error(
+                "Wait for vault cleanup or file operations to finish."
+            )
+            return False
+        mount = self.mounted_vaults.get(key)
+        session = self.unlocked_sessions.get(key)
+        if (
+            mount is None
+            or session is None
+            or session.vault is None
+            or session.data_key is None
+        ):
+            self.file_browser_page.show_error(
+                "Mount and unlock the vault before opening files externally."
+            )
+            return False
+        try:
+            store = self.file_store_factory(mount)
+            native_path = store.native_path(relative_path)
+            if not native_path.is_file():
+                raise FileServiceError("The file does not exist.")
+            native = str(native_path)
+            if program:
+                # Pass arguments as a list; never construct a shell command.
+                result = QProcess.startDetached(program, [native])
+                started = result[0] if isinstance(result, tuple) else result
+            else:
+                started = QDesktopServices.openUrl(
+                    QUrl.fromLocalFile(native)
+                )
+        except (FileServiceError, OSError, ValueError) as exc:
+            self.file_browser_page.show_error(
+                f"Unable to open file externally: {exc}"
+            )
+            return False
+        except Exception:
+            self.file_browser_page.show_error(
+                "Unable to open file externally."
+            )
+            return False
+        if not started:
+            self.file_browser_page.show_error(
+                "The operating system could not open this file. "
+                "Try Open with… and choose an application."
+            )
+            return False
+        self.file_browser_page.status_label.setText(
+            "Opened externally. Use Refresh after changes; close the external "
+            "application before unmounting."
+        )
+        return True
 
     def _file_operation_finished(self, key: str, worker) -> None:
         if self._file_workers.get(key) is not worker:
