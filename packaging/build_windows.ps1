@@ -83,16 +83,14 @@ if ($LASTEXITCODE -ne 0) {
 $env:ARX_REPO_ROOT = $repoRoot
 $guiWork = Join-Path $buildRoot "pyinstaller-gui"
 $cliWork = Join-Path $buildRoot "pyinstaller-cli"
-$specWork = Join-Path $buildRoot "spec"
-New-Item -ItemType Directory -Force -Path $specWork | Out-Null
 & $venvPython -m PyInstaller --noconfirm --clean `
-    --distpath $stageDir --workpath $guiWork --specpath $specWork `
+    --distpath $stageDir --workpath $guiWork `
     (Join-Path $repoRoot "packaging/pyinstaller_gui.spec")
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $stageDir "lexzee-vault.exe"))) {
     throw "The GUI executable build failed."
 }
 & $venvPython -m PyInstaller --noconfirm --clean `
-    --distpath $stageDir --workpath $cliWork --specpath $specWork `
+    --distpath $stageDir --workpath $cliWork `
     (Join-Path $repoRoot "packaging/pyinstaller_cli.spec")
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $stageDir "arx.exe"))) {
     throw "The CLI executable build failed."

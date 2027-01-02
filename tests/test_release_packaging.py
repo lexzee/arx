@@ -33,6 +33,7 @@ def test_windows_build_sources_and_ignore_rules_are_present():
 
     assert "pyinstaller_gui.spec" in build
     assert "pyinstaller_cli.spec" in build
+    assert "--specpath" not in build
     assert "CreateFromDirectory" in build
     assert "ISCC.exe" in build
     assert "SHA256SUMS.txt" in build
