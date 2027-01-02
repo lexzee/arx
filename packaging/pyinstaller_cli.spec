@@ -28,7 +28,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name="arx",
+    name="arx-cli",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

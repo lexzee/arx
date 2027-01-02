@@ -1,18 +1,18 @@
-#define MyAppName "LEXZEE Vault"
+#define MyAppName "ARX"
 #ifndef MyAppVersion
 #define MyAppVersion "0.1.0"
 #endif
-#define MyAppPublisher "Lexzee"
+#define MyAppPublisher "ARX"
 
 [Setup]
 AppId={{374F660E-B25E-4994-85BA-E70DB1F71650}}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
-DefaultDirName={localappdata}\Programs\LEXZEE Vault
-DefaultGroupName=LEXZEE Vault
+DefaultDirName={localappdata}\Programs\ARX
+DefaultGroupName=ARX
 OutputDir=..\..\dist\installer
-OutputBaseFilename=lexzee-vault-{#MyAppVersion}-windows-x64-setup
+OutputBaseFilename=arx-{#MyAppVersion}-windows-x64-setup
 Compression=lzma
 SolidCompression=yes
 PrivilegesRequired=lowest
@@ -21,17 +21,17 @@ ArchitecturesAllowed=x64
 ArchitecturesInstallIn64BitMode=x64
 
 [Files]
-Source: "..\..\dist\windows-x64\lexzee-vault.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\dist\windows-x64\arx.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\dist\windows-x64\arx-gui.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\dist\windows-x64\arx-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\dist\windows-x64\README.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\dist\windows-x64\RELEASE_NOTES.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\LEXZEE Vault"; Filename: "{app}\lexzee-vault.exe"
-Name: "{autodesktop}\LEXZEE Vault"; Filename: "{app}\lexzee-vault.exe"
+Name: "{autoprograms}\ARX"; Filename: "{app}\arx-gui.exe"
+Name: "{autodesktop}\ARX"; Filename: "{app}\arx-gui.exe"
 
 [Run]
-Filename: "{app}\lexzee-vault.exe"; Description: "Launch LEXZEE Vault"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\arx-gui.exe"; Description: "Launch ARX"; Flags: nowait postinstall skipifsilent
 
 [Code]
 function InitializeSetup(): Boolean;

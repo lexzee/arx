@@ -119,6 +119,7 @@ def vault_path_key(path) -> str:
 
 
 def default_registry_path() -> Path:
+    # Keep existing vault registrations available after the ARX rebrand.
     return Path(user_config_path("LEXZEE VAULT", "Lexzee")) / "vaults.json"
 
 

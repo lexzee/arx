@@ -1,1 +1,1 @@
-"""LEXZEE VAULT desktop application."""
+"""ARX desktop application."""

@@ -42,6 +42,7 @@ class SecuritySettings:
 
 
 def default_security_settings_path() -> Path:
+    # Keep the original location so existing preferences survive the ARX rebrand.
     return Path(user_config_path("LEXZEE VAULT", "Lexzee")) / "security.json"
 
 

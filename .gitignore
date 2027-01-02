@@ -6,3 +6,4 @@ Vault/
 dist/
 build/
 .pyinstaller/
+*.zip

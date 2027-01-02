@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "arx"
 version = "0.1.0"
-description = "Fortis et Inviolatus - Encrypted virtual vault filesystem"
+description = "ARX - Encrypted virtual vault filesystem"
 requires-python = ">=3.11"
 dependencies = [
     "cryptography>=44.0",
@@ -18,7 +18,8 @@ dependencies = [
 
 [project.scripts]
 arx = "app.cli:main"
-lexzee-vault = "gui.main:main"
+arx-cli = "app.cli:main"
+arx-gui = "gui.main:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

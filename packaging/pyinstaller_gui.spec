@@ -32,7 +32,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name="lexzee-vault",
+    name="arx-gui",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

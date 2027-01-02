@@ -100,7 +100,7 @@ class MainWindow(QMainWindow):
     ):
         super().__init__(parent)
         self.setObjectName("mainWindow")
-        self.setWindowTitle("LEXZEE VAULT - Encrypted storage")
+        self.setWindowTitle("ARX - Encrypted storage")
         self.setWindowIcon(QIcon(resource_path("icons/arx.svg")))
         self.resize(1280, 800)
         self.setMinimumSize(1024, 680)
@@ -209,7 +209,7 @@ class MainWindow(QMainWindow):
 
         names = QVBoxLayout()
         names.setSpacing(2)
-        title = QLabel("LEXZEE VAULT")
+        title = QLabel("ARX")
         title.setObjectName("brandTitle")
         subtitle = QLabel("Encrypted storage")
         subtitle.setObjectName("brandSubtitle")

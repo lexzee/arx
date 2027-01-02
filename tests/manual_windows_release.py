@@ -116,7 +116,7 @@ def run(args) -> None:
         registry = VaultRegistry(temporary / "registry.json")
         registry.add(vault_path)
         settings = SecuritySettingsStore(temporary / "security.json")
-        app = create_application(["lexzee-vault-windows-release-test"])
+        app = create_application(["arx-gui-windows-release-test"])
         window = MainWindow(registry=registry, settings_store=settings)
         window.security_settings = SecuritySettings(auto_lock_minutes=0)
         window._sync_auto_lock_timer()

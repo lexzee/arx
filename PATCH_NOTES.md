@@ -1,4 +1,4 @@
-# Lexzee Vault writable-mount milestones
+# ARX writable-mount milestones
 
 This build preserves the stable open-handle identity, replacement handling,
 delete-on-close lifecycle, and concurrent-access coordination from milestones
@@ -8,13 +8,14 @@ transaction locking while keeping mount-only state explicitly process-local.
 
 ## GUI Stage 1 — Foundation
 
-- Add a separate PySide6 desktop bootstrap and `lexzee-vault` entry point while
-  preserving the existing `arx` CLI entry point and vault engine.
+- Add a separate PySide6 desktop bootstrap and `arx-gui` entry point while
+  preserving the existing `arx` CLI entry point and adding the explicit `arx-cli`
+  alias.
 - Add the main window, sidebar navigation, dashboard layout, dark navy/cyan
   theme, application-icon placeholder, and explicit empty state for unregistered
   vaults. Create, unlock, manager, and settings destinations are navigation
   placeholders only; this stage does not perform vault operations.
-- Launch with `lexzee-vault` after installation or `python -m gui.main` from the
+- Launch with `arx-gui` after installation or `python -m gui.main` from the
   checkout. Heavy vault operations remain assigned to later GUI stages and must
   use Qt workers rather than the UI thread.
 - `tests/test_gui_foundation.py` covers bootstrap, empty-state rendering, and
@@ -143,27 +144,29 @@ transaction locking while keeping mount-only state explicitly process-local.
 - Tests cover mounted-root CRUD and navigation, unsafe paths, size limits,
   symlink rejection, background execution, text/hex mode conversion and encoding
   round-trips, external application requests, browser editing/rename/delete
-  flows, and lock/unmount/close blocking. Real Windows WinFsp file operations
-  and external-application handle behavior still require integration validation
-  on the Windows target.
+  flows, and lock/unmount/close blocking. A Windows 11 harness reported native
+  text editing and external-handle unmount behavior passing; final validation of
+  the ARX-renamed release artifacts remains pending.
 
 ## GUI Stage 8 — Packaging and Release Preparation
 
 - Set the release-candidate version to 0.1.0 and prepare unsigned Python wheel,
   portable Windows ZIP, and Inno Setup installer outputs. The Windows build uses
-  PyInstaller for separate GUI and CLI executables and includes Qt resources and
-  lazy WinFsp imports. Generated artifacts and checksums are written under
-  `dist/` and are not committed.
-- Add `packaging/build_windows.ps1`, PyInstaller specs, and an Inno Setup script
-  for reproducible Windows builds. WinFsp 2022 (1.10) or newer remains an
-  external prerequisite; the application packages do not install its driver.
+  PyInstaller for separate `arx-gui.exe` and `arx-cli.exe` executables and includes
+  Qt resources and lazy WinFsp imports. Generated artifacts and checksums are
+  written under `dist/` and are not committed; all ZIP files are ignored.
+- Add `packaging/build_windows.ps1`, PyInstaller specs, and `packaging/windows/arx.iss`
+  for reproducible Windows builds with Inno Setup 7 (or 6). WinFsp 2022 (1.10) or
+  newer remains an external prerequisite; the application packages do not install
+  its driver.
 - Add `RELEASE_NOTES.md`, release documentation, and `tests/manual_windows_release.ps1`
   with a disposable vault and an external helper holding a real mounted-file
   handle. The harness checks plaintext editing and failed-unmount key preservation,
   then retries cleanup after the handle closes.
-- Native Windows executable/installer builds and Windows integration validation
-  remain pending because the development sandbox is Linux. The release is not
-  final until those target-machine checks pass and signing is separately chosen.
+- A user-reported Windows run passed packaging with Inno Setup 7 and the native
+  integration harness. The ARX-renamed artifacts still require a final rebuild
+  and target-machine validation, including WinFsp shutdown/asynchronous shutdown
+  and external-handle behavior; signing remains separate and unsigned.
 
 ## Rename, replacement, and handle identity
 
@@ -345,7 +348,7 @@ transaction locking while keeping mount-only state explicitly process-local.
   written-generation size because file creation and handle disposal can return
   before WinFsp finishes Cleanup/Close. Restart an existing mount after updating
   the source so the new volume flags take effect.
-- For a diagnostic rerun, mount with `arx mount ".\Vault" "V:" --debug`.
+- For a diagnostic rerun, mount with `arx-cli mount ".\Vault" "V:" --debug`.
   This sends WinFsp's debug log and `ARX:` callback entries/failures to the
   mount console. The manual harness also prints the volume's POSIX support
   flag before the first extended rename.

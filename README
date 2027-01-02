@@ -1,4 +1,4 @@
-# LEXZEE Vault
+# ARX
 
 Encrypted virtual vault filesystem and a PySide6 desktop application.
 
@@ -8,10 +8,12 @@ Python 3.11 or newer is required.
 
 ```bash
 python -m pip install -e .
-lexzee-vault
+arx-gui
 # or
-arx --help
+arx-cli --help
 ```
+
+The original `arx` command remains available as a CLI alias.
 
 Run the regression suite with:
 
@@ -27,7 +29,7 @@ Windows-only; the Python tests use fakes where native libraries are unavailable.
 ## Windows release candidate
 
 The 0.1.0 release is unsigned. On a 64-bit Windows machine with Python 3.11+,
-WinFsp, PyInstaller, and Inno Setup 6, run:
+WinFsp, PyInstaller, and Inno Setup 7 (or 6), run:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\packaging\build_windows.ps1
@@ -36,7 +38,7 @@ powershell -ExecutionPolicy Bypass -File .\packaging\build_windows.ps1
 This builds a Python wheel, a portable ZIP, and an Inno Setup installer under
 `dist/`, plus SHA-256 checksums. The executable packages require WinFsp and do
 not install its driver. See `RELEASE_NOTES.md` for the validation status and
-known limitations.
+known limitations. Generated ZIP files are ignored by Git.
 
 For native GUI/file lifecycle validation, run:
 

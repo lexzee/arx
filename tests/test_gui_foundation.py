@@ -94,10 +94,10 @@ def wait_for_file_idle(application, window) -> None:
 
 
 def test_application_bootstrap_loads_dark_theme(application):
-    app = create_application(["lexzee-vault-test"])
+    app = create_application(["arx-gui-test"])
 
     assert app is application
-    assert app.applicationName() == "LEXZEE VAULT"
+    assert app.applicationName() == "ARX"
     assert app.styleSheet() == load_stylesheet()
     assert "#0b1220" in app.styleSheet()
     assert (Path(__file__).parents[1] / "gui/resources/icons/arx.svg").is_file()

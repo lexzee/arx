@@ -86,13 +86,13 @@ $cliWork = Join-Path $buildRoot "pyinstaller-cli"
 & $venvPython -m PyInstaller --noconfirm --clean `
     --distpath $stageDir --workpath $guiWork `
     (Join-Path $repoRoot "packaging/pyinstaller_gui.spec")
-if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $stageDir "lexzee-vault.exe"))) {
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $stageDir "arx-gui.exe"))) {
     throw "The GUI executable build failed."
 }
 & $venvPython -m PyInstaller --noconfirm --clean `
     --distpath $stageDir --workpath $cliWork `
     (Join-Path $repoRoot "packaging/pyinstaller_cli.spec")
-if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $stageDir "arx.exe"))) {
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $stageDir "arx-cli.exe"))) {
     throw "The CLI executable build failed."
 }
 
@@ -101,7 +101,7 @@ Copy-Item (Join-Path $repoRoot "packaging/windows/README.txt") `
     (Join-Path $stageDir "README.txt") -Force
 
 $portablePath = Join-Path $outputRoot `
-    "lexzee-vault-$version-windows-x64-portable.zip"
+    "arx-$version-windows-x64-portable.zip"
 if (-not $SkipPortable) {
     if (Test-Path $portablePath) {
         Remove-Item $portablePath -Force
@@ -112,7 +112,7 @@ if (-not $SkipPortable) {
 }
 
 $installerPath = Join-Path $installerDir `
-    "lexzee-vault-$version-windows-x64-setup.exe"
+    "arx-$version-windows-x64-setup.exe"
 if (-not $SkipInstaller) {
     $isccCommand = Get-Command ISCC.exe -ErrorAction SilentlyContinue
     $isccPath = if ($isccCommand) { $isccCommand.Source } else { $null }
@@ -121,17 +121,24 @@ if (-not $SkipInstaller) {
             if (-not $baseDirectory) {
                 continue
             }
-            $candidate = Join-Path $baseDirectory "Inno Setup 6\ISCC.exe"
-            if (Test-Path $candidate) {
-                $isccPath = $candidate
+            foreach ($candidate in @(
+                (Join-Path $baseDirectory "Inno Setup 7\ISCC.exe"),
+                (Join-Path $baseDirectory "Inno Setup 6\ISCC.exe")
+            )) {
+                if (Test-Path $candidate) {
+                    $isccPath = $candidate
+                    break
+                }
+            }
+            if ($isccPath) {
                 break
             }
         }
     }
     if (-not $isccPath -or -not (Test-Path $isccPath)) {
-        throw "Inno Setup 6 was not found. The wheel and portable ZIP were built; install ISCC.exe and rerun for the installer."
+        throw "Inno Setup 7 or 6 was not found. The wheel and portable ZIP were built; install ISCC.exe and rerun for the installer."
     }
-    & $isccPath (Join-Path $repoRoot "packaging/windows/lexzee-vault.iss") `
+    & $isccPath (Join-Path $repoRoot "packaging/windows/arx.iss") `
         "/DMyAppVersion=$version"
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path $installerPath)) {
         throw "The Inno Setup installer build failed."

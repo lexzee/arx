@@ -10,7 +10,7 @@ def test_release_version_and_artifact_declarations_are_consistent():
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     version = project["project"]["version"]
     gui_main = (ROOT / "gui/main.py").read_text(encoding="utf-8")
-    installer = (ROOT / "packaging/windows/lexzee-vault.iss").read_text(
+    installer = (ROOT / "packaging/windows/arx.iss").read_text(
         encoding="utf-8"
     )
     notes = (ROOT / "RELEASE_NOTES.md").read_text(encoding="utf-8")
@@ -19,8 +19,14 @@ def test_release_version_and_artifact_declarations_are_consistent():
     assert f'app.setApplicationVersion("{version}")' in gui_main
     assert f'#define MyAppVersion "{version}"' in installer
     assert version in notes
-    assert "lexzee-vault.exe" in installer
-    assert "arx.exe" in installer
+    assert "arx-gui.exe" in installer
+    assert "arx-cli.exe" in installer
+    assert 'name="arx-gui"' in (
+        ROOT / "packaging/pyinstaller_gui.spec"
+    ).read_text(encoding="utf-8")
+    assert 'name="arx-cli"' in (
+        ROOT / "packaging/pyinstaller_cli.spec"
+    ).read_text(encoding="utf-8")
     assert "unsigned" in notes.lower()
 
 
@@ -34,6 +40,9 @@ def test_windows_build_sources_and_ignore_rules_are_present():
     assert "pyinstaller_gui.spec" in build
     assert "pyinstaller_cli.spec" in build
     assert "--specpath" not in build
+    assert "arx-gui.exe" in build
+    assert "arx-cli.exe" in build
+    assert "Inno Setup 7" in build
     assert "CreateFromDirectory" in build
     assert "ISCC.exe" in build
     assert "SHA256SUMS.txt" in build
@@ -41,6 +50,7 @@ def test_windows_build_sources_and_ignore_rules_are_present():
     assert "manual_windows_release.py" in harness
     assert "dist/" in ignore
     assert "build/" in ignore
+    assert "*.zip" in ignore
 
 
 def test_release_python_sources_are_syntactically_valid():
