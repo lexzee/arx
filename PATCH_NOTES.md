@@ -5,6 +5,9 @@ delete-on-close lifecycle, and concurrent-access coordination from milestones
 3D through 3F. Stage 3F adds Windows/WinFsp compatibility validation for
 SetDelete, Cleanup, and Close ordering. Stage 4 adds cross-process metadata
 transaction locking while keeping mount-only state explicitly process-local.
+Filesystem Stage 5 rejects a second writable mount of the same vault; full
+cross-process writable namespaces remain a later-stage limitation. Filesystem
+Stage 6 adds atomic directory-subtree replacement without merging contents.
 
 ## GUI Stage 1 — Foundation
 
@@ -360,11 +363,40 @@ it should now mount successfully. Stop that mount with Ctrl+C as well. The
 persistent lock file may remain beside the vault, but it must not block the next
 mount after a successful unmount.
 
+## Filesystem Stage 6 — Directory move and replacement
+
+- `Vault.rename_path()` now supports atomic replacement of a directory subtree
+  when `replace_existing=True`, including a non-empty destination directory.
+  Replacement never merges directories: the source subtree replaces the entire
+  destination subtree in one encrypted-metadata transaction.
+- Without the replace flag, an existing destination remains a collision. File /
+  directory type mismatches and overlapping source/destination subtrees are
+  rejected before metadata is changed. Displaced object IDs are returned so
+  open handles can retain the old encrypted generations.
+- `ARXOperations.rename()` detaches only displaced destination nodes. New
+  lookups see the source subtree, while old file handles continue reading their
+  displaced contents until their final close. Failed replacement attempts leave
+  both source and destination attached and unchanged.
+- `tests/test_vault_namespace.py` covers non-empty subtree replacement,
+  displaced IDs, identity/file-info movement, no-replace rollback, type
+  mismatches, and overlapping paths. `tests/test_filesystem_handles.py` covers
+  callback behavior, explicit replace requirements, old-handle reads, and final
+  handle object reclamation.
+- `tests/manual_stage6.ps1` provides a native Windows check using the existing
+  Stage 3C POSIX `RenameInfoEx` helper. Mount a disposable vault, then run:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\tests\manual_stage6.ps1 -Mount "V:"
+  ```
+  The harness checks no-replace rejection, non-empty subtree replacement, new
+  path contents, and old-handle reads. Add `-KeepArtifacts` to retain its test
+  directory for diagnosis.
+
 ## Supported operations
 
 - Rename files and directories, including case-only renames and full subtrees.
-- Replace an existing file when WinFsp requests replacement, or replace an
-  existing empty directory with another empty directory.
+- Replace an existing file or directory subtree when WinFsp requests replacement,
+  including non-empty directories. Replacement is atomic and does not merge
+  directory contents.
 - Delete files and empty directories, including `FILE_DELETE_ON_CLOSE`;
   non-empty directory deletion is rejected.
 - Delete or rename an empty directory that exists only as an implicit parent in
@@ -407,8 +439,8 @@ mount after a successful unmount.
 
 ## Still intentionally unsupported
 
-- Moving a file or directory onto a non-empty directory.
-- Replacing a non-empty directory.
+- Moving a file onto a directory or replacing across file/directory types.
+- Merging directory contents during a rename or replacement.
 - Rename/delete of the vault root.
 - Full Windows timestamp and attribute semantics.
 - Fully coherent concurrent writable mounts in separate processes. Stage 5
@@ -427,9 +459,10 @@ mount after a successful unmount.
    `pywin32` dependencies are Windows-only.
 4. Run `python -m pytest -q` for the metadata, crypto/path, handle-lifetime,
    delete-on-close, Stage 3E concurrency, Stage 4 cross-process locking,
-   Stage 5 writable-mount exclusion, and manual-harness regression tests. On
-   Windows, also run `python -m pytest -q tests/test_vault_locking.py
-   tests/test_writable_mount.py` to exercise the Windows file-lock backends.
+   Stage 5 writable-mount exclusion, Stage 6 directory replacement, and
+   manual-harness regression tests. On Windows, also run
+   `python -m pytest -q tests/test_vault_locking.py tests/test_writable_mount.py`
+   to exercise the Windows file-lock backends.
 5. On Windows, run the extended-API Stage 3C, Stage 3D, Stage 3E, and Stage 3F
    manual harnesses against a disposable vault, one harness at a time:
    ```powershell
@@ -457,6 +490,11 @@ mount after a successful unmount.
    Add `-KeepArtifacts` to retain its disposable encrypted vault for diagnosis.
    If reusing the earlier `-Mount`/`-VaultObjects` arguments, the harness warns
    that they are compatibility-only; omit them for the direct-process test.
+   For the Stage 6 directory replacement check, run the native harness against
+   the same disposable mount:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\tests\manual_stage6.ps1 -Mount "V:"
+   ```
 6. Unmount and remount; confirm rename/delete results and logical identities
    persist. Use the extended-API harness for open-handle cases: legacy
    `MoveFile`/`File.Delete` calls can be rejected by Windows even when the
@@ -464,5 +502,7 @@ mount after a successful unmount.
 
 The Python test suite and local callback smoke tests pass, and the complete
 Stage 3F Windows manual harness passed on the target machine. Stage 4 adds
-cross-process metadata locking; the independent-mount namespace and write-buffer
-limitations described above remain intentional.
+cross-process metadata locking; Filesystem Stage 5 adds writable-mount
+exclusion, and Filesystem Stage 6 adds atomic directory-subtree replacement.
+Full independent-mount namespace and write-buffer coordination remain later-stage
+limitations.

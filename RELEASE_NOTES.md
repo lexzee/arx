@@ -13,6 +13,8 @@
   and mounted file browser destinations.
 - Mounted file browsing, text and hex preview/editing, file and folder creation,
   rename, confirmed delete, and external application opening.
+- Atomic directory-subtree replacement, including non-empty destinations when
+  replacement is explicitly requested; directory contents are never merged.
 - Automatic inactivity locking with configurable timeout and unmount-first
   cleanup behavior.
 - Python wheel and Windows packaging tooling for both a portable ZIP and an
@@ -48,13 +50,15 @@ key is included in the repository. Generated ZIP files are ignored by Git.
   not prevent unmount; explicit unmount preserved the unlocked session. This was
   not independently verified in the Linux development sandbox.
 - Before calling the release final, rebuild the ARX-renamed artifacts and run
-  `tests/manual_windows_release.ps1` plus the existing Stage 3C–3F native harnesses
-  on Windows. Complete validation must cover mounting, WinFsp shutdown and
+  `tests/manual_windows_release.ps1` plus the existing Stage 3C–3F and Stage 6
+  native harnesses on Windows. Complete validation must cover mounting, WinFsp shutdown and
   asynchronous shutdown, and external-application handle behavior. The
   failed-unmount safety path remains covered by regression tests; final
   target-machine validation and signing approval remain pending.
 - The Linux development sandbox cannot build the Windows executable artifacts;
-  `packaging/build_windows.ps1` is the reproducible Windows build path.
+  `packaging/build_windows.ps1` is the reproducible Windows build path. The
+  Stage 6 native harness has not been run in this sandbox and requires Windows
+  confirmation.
 
 ## Known limitations
 

@@ -73,6 +73,7 @@ from app.filesystem import (
     ARXOperations,
     NTStatusAccessDenied,
     NTStatusDirectoryNotEmpty,
+    NTStatusObjectNameCollision,
     NTStatusObjectNameNotFound,
 )
 from app.vault import Vault, vault_lock
@@ -198,6 +199,104 @@ def test_detached_directory_handle_does_not_list_replacement(tmp_path):
     }
     assert "new.txt" not in old_names
     assert "new.txt" in new_names
+
+
+def test_nonempty_directory_replacement_preserves_displaced_handles(tmp_path):
+    ops, vault, _key = make_operations(tmp_path)
+    source_dir = create_directory(ops, "source")
+    source_file = create_file(ops, "source/keep.txt", b"source")
+    create_directory(ops, "source/nested")
+    source_nested = create_file(ops, "source/nested/move.txt", b"nested")
+
+    old_target_dir = create_directory(ops, "target")
+    old_file = create_file(ops, "target/old.txt", b"old")
+    create_directory(ops, "target/nested")
+    old_nested_file = create_file(
+        ops, "target/nested/old.txt", b"old nested"
+    )
+    old_objects = {
+        old_file.node.object_id: vault.objects_path / old_file.node.object_id,
+        old_nested_file.node.object_id: (
+            vault.objects_path / old_nested_file.node.object_id
+        ),
+    }
+    old_file_peer = ops.open("\\target\\old.txt", 0, ACCESS)
+    old_nested_peer = ops.open("\\target\\nested\\old.txt", 0, ACCESS)
+
+    ops.rename(source_dir, "\\source", "\\target", True)
+
+    assert str(source_dir.node.path) == "\\target"
+    assert str(source_file.node.path) == "\\target\\keep.txt"
+    assert read_all(ops, source_file) == b"source"
+    assert read_all(ops, source_nested) == b"nested"
+    assert not old_target_dir.node.attached
+    assert not old_file.node.attached
+    assert not old_nested_file.node.attached
+    assert read_all(ops, old_file) == b"old"
+    assert read_all(ops, old_nested_file) == b"old nested"
+
+    # A stale handle may read its old generation, but cannot write through or
+    # issue a delete that affects the replacement now at the same pathname.
+    with pytest.raises(NTStatusAccessDenied):
+        ops.write(old_file, b"stale write", 0, False, False)
+    ops.cleanup(old_file, "\\target\\old.txt", 1)
+    assert read_all(ops, ops.open("\\target\\keep.txt", 0, ACCESS)) == b"source"
+
+    new_target = ops.open("\\target", 0, ACCESS)
+    new_names = {
+        entry["file_name"] for entry in ops.read_directory(new_target, None)
+    }
+    assert "keep.txt" in new_names
+    assert "nested" in new_names
+    assert "old.txt" not in new_names
+    old_names = {
+        entry["file_name"] for entry in ops.read_directory(old_target_dir, None)
+    }
+    assert "keep.txt" not in old_names
+    assert "nested" not in old_names
+
+    assert read_all(ops, old_file_peer) == b"old"
+    assert read_all(ops, old_nested_peer) == b"old nested"
+    assert all(path.exists() for path in old_objects.values())
+    ops.close(old_file)
+    assert old_objects[old_file.node.object_id].exists()
+    ops.close(old_file_peer)
+    assert not old_objects[old_file.node.object_id].exists()
+    ops.close(old_nested_file)
+    assert old_objects[old_nested_file.node.object_id].exists()
+    ops.close(old_nested_peer)
+    assert not old_objects[old_nested_file.node.object_id].exists()
+
+
+def test_nonempty_directory_replacement_requires_explicit_flag(tmp_path):
+    ops, _vault, _key = make_operations(tmp_path)
+    source_dir = create_directory(ops, "source")
+    source_file = create_file(ops, "source/child.txt", b"source")
+    create_directory(ops, "target")
+    old_file = create_file(ops, "target/old.txt", b"old")
+
+    with pytest.raises(NTStatusObjectNameCollision):
+        ops.rename(source_dir, "\\source", "\\target", False)
+
+    assert source_dir.node.attached
+    assert old_file.node.attached
+    assert read_all(ops, source_file) == b"source"
+    assert read_all(ops, old_file) == b"old"
+
+
+def test_directory_to_file_replacement_is_rejected_without_detaching(tmp_path):
+    ops, _vault, _key = make_operations(tmp_path)
+    source_dir = create_directory(ops, "source")
+    source_file = create_file(ops, "source/child.txt", b"source")
+    target_file = create_file(ops, "target.txt", b"target")
+
+    with pytest.raises(NTStatusAccessDenied):
+        ops.rename(source_dir, "\\source", "\\target.txt", True)
+
+    assert source_dir.node.attached
+    assert target_file.node.attached
+    assert read_all(ops, source_file) == b"source"
+    assert read_all(ops, target_file) == b"target"
 
 
 def test_replacement_preserves_old_handles_until_their_final_close(tmp_path):
