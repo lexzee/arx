@@ -147,6 +147,24 @@ transaction locking while keeping mount-only state explicitly process-local.
   and external-application handle behavior still require integration validation
   on the Windows target.
 
+## GUI Stage 8 — Packaging and Release Preparation
+
+- Set the release-candidate version to 0.1.0 and prepare unsigned Python wheel,
+  portable Windows ZIP, and Inno Setup installer outputs. The Windows build uses
+  PyInstaller for separate GUI and CLI executables and includes Qt resources and
+  lazy WinFsp imports. Generated artifacts and checksums are written under
+  `dist/` and are not committed.
+- Add `packaging/build_windows.ps1`, PyInstaller specs, and an Inno Setup script
+  for reproducible Windows builds. WinFsp 2022 (1.10) or newer remains an
+  external prerequisite; the application packages do not install its driver.
+- Add `RELEASE_NOTES.md`, release documentation, and `tests/manual_windows_release.ps1`
+  with a disposable vault and an external helper holding a real mounted-file
+  handle. The harness checks plaintext editing and failed-unmount key preservation,
+  then retries cleanup after the handle closes.
+- Native Windows executable/installer builds and Windows integration validation
+  remain pending because the development sandbox is Linux. The release is not
+  final until those target-machine checks pass and signing is separately chosen.
+
 ## Rename, replacement, and handle identity
 
 - A logical vault entry has an identity separate from its encrypted object ID.

@@ -1,1 +1,48 @@
-Test one 
+# LEXZEE Vault
+
+Encrypted virtual vault filesystem and a PySide6 desktop application.
+
+## Development
+
+Python 3.11 or newer is required.
+
+```bash
+python -m pip install -e .
+lexzee-vault
+# or
+arx --help
+```
+
+Run the regression suite with:
+
+```bash
+python -m pytest -q
+```
+
+## Windows mounting
+
+Install WinFsp 2022 (1.10) or newer before mounting a vault. Native mounting is
+Windows-only; the Python tests use fakes where native libraries are unavailable.
+
+## Windows release candidate
+
+The 0.1.0 release is unsigned. On a 64-bit Windows machine with Python 3.11+,
+WinFsp, PyInstaller, and Inno Setup 6, run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\packaging\build_windows.ps1
+```
+
+This builds a Python wheel, a portable ZIP, and an Inno Setup installer under
+`dist/`, plus SHA-256 checksums. The executable packages require WinFsp and do
+not install its driver. See `RELEASE_NOTES.md` for the validation status and
+known limitations.
+
+For native GUI/file lifecycle validation, run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\tests\manual_windows_release.ps1
+```
+
+The harness uses a disposable vault and must be run on Windows; it is not a
+substitute for the existing Stage 3C–3F native filesystem harnesses.

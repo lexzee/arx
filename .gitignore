@@ -3,3 +3,6 @@ __pycache__/
 *.egg-info/
 Vault/
 .*.arx.lock
+dist/
+build/
+.pyinstaller/
