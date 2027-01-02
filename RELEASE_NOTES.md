@@ -51,9 +51,9 @@ key is included in the repository. Generated ZIP files are ignored by Git.
   not independently verified in the Linux development sandbox.
 - Before calling the release final, rebuild the ARX-renamed artifacts and run
   `tests/manual_windows_release.ps1` plus the existing Stage 3C–3F and Stage 6
-  native harnesses on Windows. Complete validation must cover mounting, WinFsp shutdown and
-  asynchronous shutdown, and external-application handle behavior. The
-  failed-unmount safety path remains covered by regression tests; final
+  native harnesses on Windows. Complete validation must cover mounting, WinFsp
+  shutdown and asynchronous shutdown, and external-application handle behavior.
+  The failed-unmount safety path remains covered by regression tests; final
   target-machine validation and signing approval remain pending.
 - The Linux development sandbox cannot build the Windows executable artifacts;
   `packaging/build_windows.ps1` is the reproducible Windows build path. The
@@ -67,4 +67,8 @@ key is included in the repository. Generated ZIP files are ignored by Git.
   and use Refresh after external edits.
 - Stage 5 rejects a second writable mount of the same vault. Independent
   writable mounts are not a coherent shared namespace and remain unsupported.
+- WinFsp 1.10 rejects native directory replacement with open descendant handles
+  before the ARX callback (Win32 error 5). The automated callback tests cover
+  displaced directory-subtree handles; the native Stage 6 harness separately
+  covers closed directory children and open file handles.
 - Full Windows timestamp and attribute semantics remain unsupported.

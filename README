@@ -50,7 +50,11 @@ On Windows, mount a disposable vault and run:
 powershell -ExecutionPolicy Bypass -File .\tests\manual_stage6.ps1 -Mount "V:"
 ```
 
-This tests native non-empty replacement and old-handle behavior.
+This tests native non-empty replacement with closed destination children and
+file replacement with open destination handles. Use `-VaultObjects` when the
+vault is not `.\Vault`. WinFsp 1.10 rejects native directory replacement with
+open child handles before the ARX callback; displaced directory-subtree handles
+are covered by the automated callback tests.
 
 ## Windows release candidate
 

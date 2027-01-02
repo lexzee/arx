@@ -387,9 +387,13 @@ mount after a successful unmount.
   ```powershell
   powershell -ExecutionPolicy Bypass -File .\tests\manual_stage6.ps1 -Mount "V:"
   ```
-  The harness checks no-replace rejection, non-empty subtree replacement, new
-  path contents, and old-handle reads. Add `-KeepArtifacts` to retain its test
-  directory for diagnosis.
+  The harness checks no-replace rejection, non-empty subtree replacement with
+  closed destination children, and native file replacement with open
+  destination handles. Add `-VaultObjects` if the vault is not `.\Vault`, and
+  `-KeepArtifacts` to retain its test directory for diagnosis. WinFsp 1.10
+  rejects native directory replacement with open child handles before the ARX
+  callback; displaced directory-subtree handles are covered by the callback
+  tests in `tests/test_filesystem_handles.py`.
 
 ## Supported operations
 
@@ -446,6 +450,11 @@ mount after a successful unmount.
 - Fully coherent concurrent writable mounts in separate processes. Stage 5
   rejects a second writable mount of the same vault; shared namespaces, open
   handles, write buffers, and final-close coordination remain process-local.
+- Native WinFsp 1.10 directory replacement with open descendant handles is
+  rejected by the FSD before the ARX rename callback (Win32 error 5). The
+  callback-level displaced-handle behavior remains covered by automated tests;
+  the native Stage 6 harness tests closed destination children and separately
+  tests open file handles.
 - Files larger than 64 MiB when opened for modification (existing RAM-buffer
   limit).
 
@@ -505,4 +514,5 @@ Stage 3F Windows manual harness passed on the target machine. Stage 4 adds
 cross-process metadata locking; Filesystem Stage 5 adds writable-mount
 exclusion, and Filesystem Stage 6 adds atomic directory-subtree replacement.
 Full independent-mount namespace and write-buffer coordination remain later-stage
-limitations.
+limitations. Native WinFsp directory replacement with open descendant handles
+is a driver-level limitation; Stage 6 does not claim to bypass that check.
