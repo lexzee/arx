@@ -84,6 +84,15 @@ def wait_for_mount_idle(application, window) -> None:
     assert not window._unmount_workers, "Unmount worker did not finish"
 
 
+def wait_for_file_idle(application, window) -> None:
+    deadline = time.monotonic() + 5
+    while window._file_workers and time.monotonic() < deadline:
+        application.processEvents()
+        time.sleep(0.01)
+    application.processEvents()
+    assert not window._file_workers, "File operation did not finish"
+
+
 def test_application_bootstrap_loads_dark_theme(application):
     app = create_application(["lexzee-vault-test"])
 
@@ -99,7 +108,7 @@ def test_dashboard_starts_with_empty_state_and_sidebar(application, tmp_path):
     try:
         assert window.current_page_key == "dashboard"
         assert window.page_stack.currentWidget() is window.dashboard
-        assert window.sidebar.count() == 5
+        assert window.sidebar.count() == 6
         labels = [label.text() for label in window.dashboard.findChildren(QLabel)]
         assert "No vaults registered yet" in labels
         assert "0" in labels
@@ -128,6 +137,9 @@ def test_sidebar_and_dashboard_actions_navigate_without_vault_operations(
         assert window.current_page_key == "settings"
         window.navigate_to("dashboard")
         assert window.current_page_key == "dashboard"
+        window.sidebar.setCurrentRow(4)
+        application.processEvents()
+        assert window.current_page_key == "browser"
     finally:
         close_window(window)
 
@@ -516,11 +528,20 @@ def _enable_fake_mounting(monkeypatch) -> None:
     )
 
 
-def _unlocked_window(application, tmp_path, monkeypatch, name="Mount Vault"):
+def _unlocked_window(
+    application,
+    tmp_path,
+    monkeypatch,
+    name="Mount Vault",
+    file_store_factory=None,
+):
     vault = make_vault(tmp_path / name)
     registry = VaultRegistry(tmp_path / "registry.json")
     registry.add(vault)
-    window = MainWindow(registry=registry)
+    window = MainWindow(
+        registry=registry,
+        file_store_factory=file_store_factory,
+    )
     key = b"k" * 32
     monkeypatch.setattr(
         Vault, "authenticate", classmethod(lambda cls, password: key)
@@ -1028,3 +1049,232 @@ def test_failed_auto_lock_unmount_preserves_session_without_retry(
         window.lock_all_vaults()
         wait_for_mount_idle(application, window)
         close_window(window)
+
+
+def test_file_browser_supports_browse_edit_rename_and_delete(
+    application, tmp_path, monkeypatch
+):
+    from PySide6.QtCore import Qt
+
+    from gui.services.file_service import MountedFileStore
+
+    _enable_fake_mounting(monkeypatch)
+    mounted_root = tmp_path / "mounted-files"
+    (mounted_root / "docs").mkdir(parents=True)
+    (mounted_root / "docs" / "note.txt").write_text("before", encoding="utf-8")
+    (mounted_root / "root.bin").write_bytes(b"\x00\xff")
+    list_threads = []
+
+    class RecordingStore(MountedFileStore):
+        def list_directory(self, path=""):
+            list_threads.append(threading.get_ident())
+            return super().list_directory(path)
+
+    factory = lambda mount: RecordingStore(mount.mountpoint, root=mounted_root)
+    window, vault, _session, _key = _unlocked_window(
+        application,
+        tmp_path,
+        monkeypatch,
+        "File Browser Vault",
+        file_store_factory=factory,
+    )
+    filesystem = _FakeFileSystem()
+    calls = []
+    _fake_mount(monkeypatch, filesystem, calls)
+    try:
+        assert window._mount_vault(str(vault), "V:")
+        wait_for_mount_idle(application, window)
+        window._open_file_browser_page(str(vault))
+        wait_for_file_idle(application, window)
+        page = window.file_browser_page
+        assert window.current_page_key == "browser"
+        assert page.file_list.count() == 2
+        assert list_threads
+        assert list_threads[0] != threading.get_ident()
+
+        binary_item = next(
+            page.file_list.item(index)
+            for index in range(page.file_list.count())
+            if page.file_list.item(index).data(Qt.ItemDataRole.UserRole).name
+            == "root.bin"
+        )
+        page.file_list.setCurrentItem(binary_item)
+        wait_for_file_idle(application, window)
+        assert page._editor_mode == "hex"
+        page.editor.setPlainText("01 02")
+        page.save_button.click()
+        wait_for_file_idle(application, window)
+        assert (mounted_root / "root.bin").read_bytes() == b"\x01\x02"
+
+        docs_item = next(
+            page.file_list.item(index)
+            for index in range(page.file_list.count())
+            if page.file_list.item(index).data(Qt.ItemDataRole.UserRole).name
+            == "docs"
+        )
+        page._entry_double_clicked(docs_item)
+        wait_for_file_idle(application, window)
+        assert page.current_path == "docs"
+        note_item = next(
+            page.file_list.item(index)
+            for index in range(page.file_list.count())
+            if page.file_list.item(index).data(Qt.ItemDataRole.UserRole).name
+            == "note.txt"
+        )
+        page.file_list.setCurrentItem(note_item)
+        wait_for_file_idle(application, window)
+        assert page.editor.toPlainText() == "before"
+
+        page.editor.setPlainText("after")
+        page.save_button.click()
+        wait_for_file_idle(application, window)
+        assert (mounted_root / "docs" / "note.txt").read_text(
+            encoding="utf-8"
+        ) == "after"
+        assert page.status_label.text() == "File saved."
+
+        monkeypatch.setattr(
+            "gui.windows.file_browser.QInputDialog.getText",
+            lambda *args, **kwargs: ("renamed.txt", True),
+        )
+        page.rename_button.click()
+        wait_for_file_idle(application, window)
+        assert not (mounted_root / "docs" / "note.txt").exists()
+        assert (mounted_root / "docs" / "renamed.txt").read_text(
+            encoding="utf-8"
+        ) == "after"
+
+        renamed_item = next(
+            page.file_list.item(index)
+            for index in range(page.file_list.count())
+            if page.file_list.item(index).data(Qt.ItemDataRole.UserRole).name
+            == "renamed.txt"
+        )
+        page.file_list.setCurrentItem(renamed_item)
+        wait_for_file_idle(application, window)
+        monkeypatch.setattr(
+            QMessageBox,
+            "question",
+            lambda *args, **kwargs: QMessageBox.StandardButton.Yes,
+        )
+        page.delete_button.click()
+        wait_for_file_idle(application, window)
+        assert not (mounted_root / "docs" / "renamed.txt").exists()
+    finally:
+        window.lock_all_vaults()
+        wait_for_file_idle(application, window)
+        wait_for_mount_idle(application, window)
+        close_window(window)
+
+
+def test_file_operation_blocks_lock_unmount_and_close(
+    application, tmp_path, monkeypatch
+):
+    _enable_fake_mounting(monkeypatch)
+    started = threading.Event()
+    release = threading.Event()
+
+    class BlockingStore:
+        def list_directory(self, _path):
+            started.set()
+            assert release.wait(5)
+            return []
+
+    window, vault, session, key = _unlocked_window(
+        application,
+        tmp_path,
+        monkeypatch,
+        "Blocked File Operation",
+        file_store_factory=lambda _mount: BlockingStore(),
+    )
+    key = session.data_key
+    filesystem = _FakeFileSystem()
+    calls = []
+    _fake_mount(monkeypatch, filesystem, calls)
+    try:
+        assert window._mount_vault(str(vault), "V:")
+        wait_for_mount_idle(application, window)
+        window._open_file_browser_page(str(vault))
+        deadline = time.monotonic() + 5
+        while not started.is_set() and time.monotonic() < deadline:
+            application.processEvents()
+            time.sleep(0.01)
+        assert started.is_set()
+        assert window._file_workers
+
+        assert not window._unmount_vault(str(vault))
+        assert not window._lock_vault(str(vault))
+        assert not window.lock_all_vaults()
+        monkeypatch.setattr(QMessageBox, "information", lambda *args: None)
+        window.close()
+        application.processEvents()
+        assert filesystem.stop_calls == 0
+        assert bytes(session.data_key) == key
+        assert not window._close_when_ready
+
+        release.set()
+        wait_for_file_idle(application, window)
+        assert window.lock_all_vaults()
+        wait_for_mount_idle(application, window)
+        assert filesystem.stopped
+        assert not window.unlocked_sessions
+        assert key == b"\0" * 32
+    finally:
+        release.set()
+        window.lock_all_vaults()
+        wait_for_file_idle(application, window)
+        wait_for_mount_idle(application, window)
+        close_window(window)
+
+
+def test_failed_file_read_cannot_save_previous_files_contents(
+    application, tmp_path
+):
+    from gui.services.file_service import MountedFileStore
+    from gui.services.mount_service import VaultMount
+    from gui.services.vault_registry import vault_path_key
+    from gui.services.vault_service import UnlockedVault
+    from gui.windows.file_browser import FileBrowserPage
+
+    root = tmp_path / "mounted"
+    root.mkdir()
+    (root / "a.txt").write_text("A", encoding="utf-8")
+    (root / "b.txt").write_text("B", encoding="utf-8")
+    vault_path = make_vault(tmp_path / "Browser Safety")
+    session = UnlockedVault(Vault(vault_path), b"k" * 32)
+    key = vault_path_key(vault_path)
+    mounts = {key: VaultMount(vault_path, "V:", object())}
+    sessions = {key: session}
+    store = MountedFileStore("V:", root=root)
+    page = FileBrowserPage(sessions=sessions, mounts=mounts)
+
+    def handle_request(request):
+        if request.operation == "list":
+            page.complete_operation(
+                request, store.list_directory(request.path)
+            )
+        elif request.operation == "read":
+            if request.path == "b.txt":
+                page.complete_operation(request, None, "read failed")
+            else:
+                page.complete_operation(
+                    request, store.read_file(request.path)
+                )
+
+    page.operation_requested.connect(handle_request)
+    try:
+        page.open_selected_vault(force=True)
+        first = page.file_list.item(0)
+        page.file_list.setCurrentItem(first)
+        assert page.editor.toPlainText() == "A"
+        second = page.file_list.item(1)
+        page.file_list.setCurrentItem(second)
+        assert page.editor.toPlainText() == ""
+        assert not page.save_button.isEnabled()
+        page.editor.setPlainText("must not be written")
+        page._save_file()
+        assert (root / "b.txt").read_text(encoding="utf-8") == "B"
+    finally:
+        session.clear()
+        page.deleteLater()
+        application.processEvents()

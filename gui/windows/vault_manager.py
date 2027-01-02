@@ -22,6 +22,7 @@ class VaultManagerPage(QWidget):
 
     mount_requested = Signal(str, str)
     unmount_requested = Signal(str)
+    browse_requested = Signal(str)
 
     def __init__(
         self, sessions=None, mounts=None, on_back=None, parent=None
@@ -98,6 +99,12 @@ class VaultManagerPage(QWidget):
         buttons = QHBoxLayout()
         buttons.setSpacing(12)
         buttons.addStretch()
+        self.browse_button = QPushButton("Browse files")
+        self.browse_button.setObjectName("secondaryButton")
+        self.browse_button.clicked.connect(
+            lambda _checked=False: self._request_browse()
+        )
+        buttons.addWidget(self.browse_button)
         self.unmount_button = QPushButton("Unmount")
         self.unmount_button.setObjectName("dangerButton")
         self.unmount_button.clicked.connect(
@@ -210,6 +217,7 @@ class VaultManagerPage(QWidget):
             has_session and mount is None and not busy and supported
         )
         self.unmount_button.setEnabled(mount is not None and not busy)
+        self.browse_button.setEnabled(mount is not None and not busy)
 
         if mount is not None:
             self.mount_hint.setText(
@@ -262,6 +270,14 @@ class VaultManagerPage(QWidget):
             return
         self.clear_error()
         self.unmount_requested.emit(str(path))
+
+    def _request_browse(self) -> None:
+        path = self.selected_path()
+        if not path:
+            self.show_error("Select a mounted vault.")
+            return
+        self.clear_error()
+        self.browse_requested.emit(str(path))
 
     def show_error(self, message: str) -> None:
         self.error_label.setText(message)

@@ -186,6 +186,37 @@ QListWidget#vaultList::item {
     margin: 0 0 10px 0;
 }
 
+QListWidget#fileList {
+    background-color: #0b1220;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    color: #e2e8f0;
+    padding: 6px;
+}
+
+QListWidget#fileList::item {
+    padding: 9px;
+    border-radius: 5px;
+}
+
+QListWidget#fileList::item:selected {
+    background-color: #123b4a;
+    color: #67e8f9;
+}
+
+QPlainTextEdit#fileEditor {
+    background-color: #0b1220;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    color: #f8fafc;
+    padding: 10px;
+    selection-background-color: #0891b2;
+}
+
+QPlainTextEdit#fileEditor:focus {
+    border: 1px solid #22d3ee;
+}
+
 QWidget#vaultCard {
     background-color: #111c2e;
     border: 1px solid #1e293b;

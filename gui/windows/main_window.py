@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from gui.resources import resource_path
+from gui.services.file_service import MountedFileStore
 from gui.services.mount_service import (
     VaultMount,
     mount_supported,
@@ -37,9 +38,11 @@ from gui.services.vault_registry import (
 )
 from gui.windows.create_vault import CreateVaultPage
 from gui.windows.dashboard import DashboardPage
+from gui.windows.file_browser import FileBrowserPage
 from gui.windows.settings_page import SettingsPage
 from gui.windows.unlock_vault import UnlockVaultPage
 from gui.windows.vault_manager import VaultManagerPage
+from gui.workers.file_worker import FileOperationWorker
 from gui.workers.mount_worker import MountVaultWorker, UnmountVaultWorker
 
 
@@ -84,10 +87,17 @@ class MainWindow(QMainWindow):
         ("create", "Create Vault"),
         ("unlock", "Unlock Vault"),
         ("manager", "Vault Manager"),
+        ("browser", "File Browser"),
         ("settings", "Settings"),
     )
 
-    def __init__(self, parent=None, registry=None, settings_store=None):
+    def __init__(
+        self,
+        parent=None,
+        registry=None,
+        settings_store=None,
+        file_store_factory=None,
+    ):
         super().__init__(parent)
         self.setObjectName("mainWindow")
         self.setWindowTitle("LEXZEE VAULT - Encrypted storage")
@@ -120,6 +130,10 @@ class MainWindow(QMainWindow):
         self.mounts = self.mounted_vaults
         self._mount_workers = {}
         self._unmount_workers = {}
+        self._file_workers = {}
+        self.file_store_factory = file_store_factory or (
+            lambda mount: MountedFileStore(mount.mountpoint)
+        )
         self._pending_locks = set()
         self._lock_all_when_ready = False
         self._close_when_ready = False
@@ -272,7 +286,20 @@ class MainWindow(QMainWindow):
         self.manager_page = self.vault_manager_page
         self.vault_manager_page.mount_requested.connect(self._mount_vault)
         self.vault_manager_page.unmount_requested.connect(self._unmount_vault)
+        self.vault_manager_page.browse_requested.connect(
+            self._open_file_browser_page
+        )
         self._add_page("manager", self.vault_manager_page)
+
+        self.file_browser_page = FileBrowserPage(
+            sessions=self.unlocked_sessions,
+            mounts=self.mounted_vaults,
+            on_back=lambda: self.navigate_to("dashboard"),
+        )
+        self.file_browser_page.operation_requested.connect(
+            self._request_file_operation
+        )
+        self._add_page("browser", self.file_browser_page)
 
         self.settings_page = SettingsPage(
             settings=self.security_settings,
@@ -294,6 +321,11 @@ class MainWindow(QMainWindow):
         if path:
             self.vault_manager_page.select_vault(path)
             self._refresh_manager()
+
+    def _open_file_browser_page(self, path: str = "") -> None:
+        if path:
+            self.file_browser_page.select_vault(path, notify=False)
+        self.navigate_to("browser")
 
     def _add_vault(self) -> None:
         selected = QFileDialog.getExistingDirectory(
@@ -343,7 +375,11 @@ class MainWindow(QMainWindow):
         self.refresh_dashboard()
 
     def _manager_busy_paths(self):
-        return set(self._mount_workers) | set(self._unmount_workers)
+        return (
+            set(self._mount_workers)
+            | set(self._unmount_workers)
+            | set(self._file_workers)
+        )
 
     def _refresh_manager(self) -> None:
         page = getattr(self, "vault_manager_page", None)
@@ -354,10 +390,22 @@ class MainWindow(QMainWindow):
                 busy_paths=self._manager_busy_paths(),
             )
 
+    def _refresh_file_browser(self) -> None:
+        page = getattr(self, "file_browser_page", None)
+        if page is not None:
+            page.refresh_vaults(
+                self.unlocked_sessions,
+                self.mounted_vaults,
+                busy_paths=self._manager_busy_paths(),
+            )
+
     def _refresh_mount_state(self) -> None:
         self.refresh_dashboard()
         self._refresh_manager()
+        self._refresh_file_browser()
         self._sync_auto_lock_timer()
+        if self._current_key == "browser":
+            self.file_browser_page.open_selected_vault()
 
     def _save_security_settings(self, settings: SecuritySettings) -> bool:
         try:
@@ -374,6 +422,81 @@ class MainWindow(QMainWindow):
         else:
             self._restart_auto_lock_timer()
         return True
+
+    def _reject_file_request(self, request, message: str) -> None:
+        self.file_browser_page.complete_operation(request, None, message)
+        self.file_browser_page.show_error(message)
+
+    def _request_file_operation(self, request) -> None:
+        """Start one mounted-file operation while preserving mount safety."""
+        key = vault_path_key(request.vault_path)
+        if self._file_workers:
+            self._reject_file_request(
+                request, "Wait for the current file operation to finish."
+            )
+            return
+        if self._lock_all_when_ready or self._close_when_ready:
+            self._reject_file_request(
+                request, "Wait for vault cleanup to finish before file operations."
+            )
+            return
+        if self._mount_workers or self._unmount_workers:
+            self._reject_file_request(
+                request, "Wait for the mount operation to finish."
+            )
+            return
+        mount = self.mounted_vaults.get(key)
+        session = self.unlocked_sessions.get(key)
+        if (
+            mount is None
+            or session is None
+            or session.vault is None
+            or session.data_key is None
+        ):
+            self._reject_file_request(
+                request, "Mount and unlock the vault before browsing files."
+            )
+            return
+        try:
+            store = self.file_store_factory(mount)
+        except Exception as exc:
+            self._reject_file_request(
+                request, f"Unable to open the mounted vault: {exc}"
+            )
+            return
+        worker = FileOperationWorker(store, request)
+        self._file_workers[key] = worker
+        worker.finished.connect(
+            lambda key=key, worker=worker: self._file_operation_finished(
+                key, worker
+            )
+        )
+        self._refresh_file_browser()
+        try:
+            worker.start()
+        except Exception as exc:
+            self._file_workers.pop(key, None)
+            worker.clear()
+            worker.deleteLater()
+            self._reject_file_request(
+                request, f"Unable to start the file operation: {exc}"
+            )
+            self._refresh_file_browser()
+
+    def _file_operation_finished(self, key: str, worker) -> None:
+        if self._file_workers.get(key) is not worker:
+            return
+        self._file_workers.pop(key, None)
+        request = worker.request
+        try:
+            self.file_browser_page.complete_operation(
+                request, worker.result, worker.error
+            )
+        finally:
+            worker.clear()
+            worker.deleteLater()
+            self._refresh_file_browser()
+            self._maybe_run_auto_lock()
 
     def eventFilter(self, watched, event) -> bool:
         if event.type() in (
@@ -438,7 +561,11 @@ class MainWindow(QMainWindow):
         if self._lock_all_when_ready or self._close_when_ready:
             self._auto_lock_pending = False
             return
-        if self.unlock_vault_page.is_authenticating() or self._mount_workers:
+        if (
+            self.unlock_vault_page.is_authenticating()
+            or self._mount_workers
+            or self._file_workers
+        ):
             # A key must remain available until any in-flight operation has
             # finished.  Worker completion signals call this method again.
             return
@@ -494,6 +621,11 @@ class MainWindow(QMainWindow):
     def _mount_vault(self, path: str, mountpoint: str) -> bool:
         """Start a background mount for an unlocked vault."""
         key = vault_path_key(path)
+        if self._file_workers:
+            self.vault_manager_page.show_error(
+                "Wait for the file operation to finish before mounting."
+            )
+            return False
         session = self.unlocked_sessions.get(key)
         if session is None or session.vault is None or session.data_key is None:
             self.vault_manager_page.show_error(
@@ -581,6 +713,11 @@ class MainWindow(QMainWindow):
     def _unmount_vault(self, path: str, lock_after: bool = False) -> bool:
         """Stop a mount, optionally clearing its session after it stops."""
         key = vault_path_key(path)
+        if self._file_workers:
+            self.vault_manager_page.show_error(
+                "Wait for the file operation to finish before unmounting."
+            )
+            return False
         if key in self._mount_workers:
             if lock_after:
                 self.vault_manager_page.show_error(
@@ -652,6 +789,8 @@ class MainWindow(QMainWindow):
             self._maybe_run_auto_lock()
 
     def _clear_session(self, key: str) -> bool:
+        if self._file_workers:
+            return False
         session = self.unlocked_sessions.pop(key, None)
         path = session.path if session is not None and session.path else key
         if session is not None:
@@ -663,7 +802,7 @@ class MainWindow(QMainWindow):
         return True
 
     def _clear_all_sessions(self) -> bool:
-        if self.unlock_vault_page.is_authenticating():
+        if self.unlock_vault_page.is_authenticating() or self._file_workers:
             return False
         self.unlock_vault_page.lock(notify=False)
         for session in list(self.unlocked_sessions.values()):
@@ -698,6 +837,11 @@ class MainWindow(QMainWindow):
             )
             return False
         key = vault_path_key(path)
+        if self._file_workers:
+            self.vault_manager_page.show_error(
+                "Wait for the file operation to finish before locking."
+            )
+            return False
         if key in self._mount_workers:
             self.vault_manager_page.show_error(
                 "Wait for mounting to finish before locking."
@@ -718,9 +862,9 @@ class MainWindow(QMainWindow):
                 "Wait for authentication to finish before locking."
             )
             return False
-        if self._mount_workers:
+        if self._mount_workers or self._file_workers:
             self.vault_manager_page.show_error(
-                "Wait for mounting to finish before locking."
+                "Wait for mount or file operations to finish before locking."
             )
             return False
         if self._lock_all_when_ready:
@@ -754,6 +898,9 @@ class MainWindow(QMainWindow):
             return
         key = item.data(Qt.ItemDataRole.UserRole)
         if key in self._pages:
+            if key == "browser":
+                self._refresh_file_browser()
+                self.file_browser_page.open_selected_vault()
             self._show_page(key)
 
     def closeEvent(self, event) -> None:
@@ -780,6 +927,14 @@ class MainWindow(QMainWindow):
                 self,
                 "Mount in progress",
                 "Please wait for mounting to finish before closing.",
+            )
+            event.ignore()
+            return
+        if self._file_workers:
+            QMessageBox.information(
+                self,
+                "File operation in progress",
+                "Please wait for the file operation to finish before closing.",
             )
             event.ignore()
             return
@@ -840,6 +995,9 @@ class MainWindow(QMainWindow):
             )
         elif key == "manager":
             self._refresh_manager()
+        elif key == "browser":
+            self._refresh_file_browser()
+            self.file_browser_page.open_selected_vault()
         row = self._rows[key]
         if self.sidebar.currentRow() == row:
             self._show_page(key)

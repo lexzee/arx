@@ -119,6 +119,26 @@ transaction locking while keeping mount-only state explicitly process-local.
   ordering, and failed-unmount safety. Native Windows mounting remains a separate
   integration validation requirement.
 
+## GUI Stage 7 — Mounted File Browser
+
+- Add a File Browser destination and a Vault Manager **Browse files** action for
+  mounted vaults. The browser lists immediate files and folders, supports Up and
+  double-click navigation, and previews UTF-8 text or binary data in a hex editor.
+- File operations run in a `QThread` through the active mounted drive, rather
+  than bypassing the ARX namespace through direct metadata calls. Create file,
+  create folder, edit/save, rename, and delete are supported. Edits use a
+  temporary file and atomic replacement; renames do not overwrite an existing
+  destination. Delete requires confirmation, and folder deletion explicitly
+  includes its contents. Symlink and reparse-point components are rejected.
+- Browser reads and edits are bounded to 64 MiB. Only one file operation runs at
+  a time. Locking, explicit unmounting, lock-all/auto-lock, mounting, and window
+  close wait for or reject work while a file operation is active, preserving the
+  Stage 5 unmount-before-key-clearing lifecycle.
+- Tests cover mounted-root CRUD and navigation, unsafe paths, size limits,
+  symlink rejection, background execution, browser editing/rename/delete flows,
+  and lock/unmount/close blocking. Real Windows WinFsp file operations still
+  require integration validation on the Windows target.
+
 ## Rename, replacement, and handle identity
 
 - A logical vault entry has an identity separate from its encrypted object ID.
